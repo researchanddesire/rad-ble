@@ -41,6 +41,8 @@ inline constexpr size_t STREAM_HEADER_BYTES = {limits["streamHeaderBytes"]};
 inline constexpr size_t DEVICE_NAME_MAX_BYTES = {limits["deviceNameMaxBytes"]};
 inline constexpr size_t OTA_FRAME_HEADER_BYTES = {limits["otaFrameHeaderBytes"]};
 inline constexpr size_t OTA_CHUNK_MAX_BYTES = {limits["otaChunkMaxBytes"]};
+inline constexpr size_t OTA_PROVENANCE_MAX_BYTES = {limits["otaProvenanceMaxBytes"]};
+inline constexpr size_t OTA_MANIFEST_MAX_BYTES = {limits["otaManifestMaxBytes"]};
 
 {services}
 
@@ -66,6 +68,8 @@ export const RAD_BLE_DEVICE_NAME_MAX_BYTES = {limits["deviceNameMaxBytes"]};
 export const RAD_BLE_STREAM_FRAME_HEADER_BYTES = {limits["streamHeaderBytes"]};
 export const RAD_BLE_OTA_FRAME_HEADER_BYTES = {limits["otaFrameHeaderBytes"]};
 export const RAD_BLE_OTA_CHUNK_MAX_BYTES = {limits["otaChunkMaxBytes"]};
+export const RAD_BLE_OTA_PROVENANCE_MAX_BYTES = {limits["otaProvenanceMaxBytes"]};
+export const RAD_BLE_OTA_MANIFEST_MAX_BYTES = {limits["otaManifestMaxBytes"]};
 
 export const RAD_BLE_SERVICE_UUIDS = {services} as const;
 export const RAD_BLE_CHARACTERISTIC_SUFFIXES = {suffixes} as const;

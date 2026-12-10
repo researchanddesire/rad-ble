@@ -50,3 +50,29 @@ class ReleaseVersionTests(unittest.TestCase):
         package = json.loads((root / "library.json").read_text())
         manifest = json.loads((root / "protocol" / "rad-ble-v1.json").read_text())
         self.assertEqual(package["version"], manifest["libraryVersion"])
+
+
+class SigningKeyTests(unittest.TestCase):
+    # SHA-256 of each public key's DER, as pinned by the firmware release
+    # workflows (PROVENANCE_KEYS in .github/scripts/publish_immutable_firmware.py
+    # of every firmware repository).
+    FINGERPRINTS = {
+        "rd-fw-production-2026-08-01": ("main", "13f51408cd35f7925d9405e1b04d4e6ebdb57d2149f0eae522caaf3fc4d3aed6"),
+        "rd-fw-staging-2026-08-01": ("staging", "35fb9c22de8d69e3a1bb999c69f110b53b4879cd884af10b92cc137013b1c2cc"),
+    }
+
+    def test_built_in_keys_match_the_release_signing_keys(self):
+        import base64
+        import hashlib
+
+        source = (Path(__file__).resolve().parents[1] / "src" / "RadBleOtaProvenance.h").read_text()
+        block = source.split("RAD_FIRMWARE_SIGNING_KEYS[] = {", 1)[1].split("};", 1)[0]
+        entries = re.findall(
+            r'\{"([^"]+)", "([^"]+)",\s*((?:"[^"]*"\s*)+)\}', block)
+        found = {}
+        for key_id, track, pem_literals in entries:
+            pem = "".join(re.findall(r'"([^"]*)"', pem_literals)).replace("\\n", "\n")
+            body = pem.split("-----BEGIN PUBLIC KEY-----", 1)[1].split("-----END PUBLIC KEY-----", 1)[0]
+            der = base64.b64decode("".join(body.split()))
+            found[key_id] = (track, hashlib.sha256(der).hexdigest())
+        self.assertEqual(found, self.FINGERPRINTS)

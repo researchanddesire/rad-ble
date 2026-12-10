@@ -12,8 +12,16 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
+#include <mbedtls/pk.h>
 #include <mbedtls/sha256.h>
 #include <mbedtls/version.h>
+
+// Development builds may define RADBLE_ALLOW_UNSIGNED_OTA=1 to let direct OTA
+// install an image that comes without signed provenance. Never set it in a
+// staging or production build profile.
+#ifndef RADBLE_ALLOW_UNSIGNED_OTA
+#define RADBLE_ALLOW_UNSIGNED_OTA 0
+#endif
 
 namespace radble {
 namespace {
@@ -43,6 +51,37 @@ int sha256Finish(mbedtls_sha256_context *context, uint8_t *digest) {
   return mbedtls_sha256_finish_ret(context, digest);
 }
 #endif
+
+bool sha256Digest(const uint8_t *data, size_t length, uint8_t *digest) {
+  mbedtls_sha256_context context;
+  mbedtls_sha256_init(&context);
+  const bool ok = sha256Starts(&context) == 0 &&
+                  sha256Update(&context, data, length) == 0 &&
+                  sha256Finish(&context, digest) == 0;
+  mbedtls_sha256_free(&context);
+  return ok;
+}
+
+// provenance::SignatureVerifier for the device: ECDSA P-256 with SHA-256.
+bool verifyEs256(const char *publicKeyPem, const uint8_t *message,
+                 size_t length, const uint8_t *derSignature,
+                 size_t derLength) {
+  uint8_t digest[32];
+  if (publicKeyPem == nullptr || !sha256Digest(message, length, digest))
+    return false;
+  mbedtls_pk_context key;
+  mbedtls_pk_init(&key);
+  int result = mbedtls_pk_parse_public_key(
+      &key, reinterpret_cast<const unsigned char *>(publicKeyPem),
+      strlen(publicKeyPem) + 1);
+  if (result == 0 && !mbedtls_pk_can_do(&key, MBEDTLS_PK_ECDSA))
+    result = -1;
+  if (result == 0)
+    result = mbedtls_pk_verify(&key, MBEDTLS_MD_SHA256, digest,
+                               sizeof(digest), derSignature, derLength);
+  mbedtls_pk_free(&key);
+  return result == 0;
+}
 
 enum QueueKind : uint8_t {
   QUEUE_REQUEST = 0,
@@ -641,6 +680,30 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
           ? "unknown"
           : config_.identity.firmwareVersion,
       ESP.getChipModel(), static_cast<unsigned>(ESP.getFlashChipSize()));
+  if (hasChannel(config_, CHANNEL_APPLICATION_OTA)) {
+#if RADBLE_ALLOW_UNSIGNED_OTA
+    Serial.println("[RAD BLE] warning: direct OTA accepts unsigned images "
+                   "(RADBLE_ALLOW_UNSIGNED_OTA); development builds only");
+#else
+    Serial.printf("[RAD BLE] direct OTA installs only signed %s releases "
+                  "(variant %s, track %s, downgrades %s)\n",
+                  config_.otaVerification.deviceType == nullptr
+                      ? config_.identity.deviceType
+                      : config_.otaVerification.deviceType,
+                  config_.otaVerification.hardwareVariant == nullptr
+                      ? "any"
+                      : config_.otaVerification.hardwareVariant,
+                  config_.otaVerification.track == nullptr
+                      ? "any"
+                      : config_.otaVerification.track,
+                  config_.otaVerification.allowDowngrade ? "allowed"
+                                                         : "refused");
+#endif
+    if (config_.otaVerification.keys != nullptr &&
+        config_.otaVerification.keyCount == 0)
+      Serial.println("[RAD BLE] warning: otaVerification.keys is empty; "
+                     "direct OTA refuses every release");
+  }
   return true;
 }
 
@@ -868,6 +931,11 @@ void Server::taskLoop() {
       checkStackHeadroom();
     expireLease();
     expireOtaResume();
+    // onDisconnect only drops the owner; free the staged documents here, on
+    // the task that writes them.
+    if (otaDocumentsOwner_ == 0xffff &&
+        (otaProvenanceTotal_ != 0 || otaManifestTotal_ != 0))
+      clearOtaDocuments();
     if (millis() - lastRefreshAt_ >= 250)
       refreshSnapshots();
     publishScheduledStream();
@@ -1060,8 +1128,11 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
     const String result =
         String("{\"direct\":") +
         (hasChannel(config_, CHANNEL_APPLICATION_OTA) ? "true" : "false") +
-        ",\"network\":true,\"verified\":true,"
-        "\"framing\":\"v1\",\"chunkMax\":480,"
+        ",\"network\":true,\"verified\":" +
+        (RADBLE_ALLOW_UNSIGNED_OTA ? "false" : "true") +
+        ",\"provenanceMaxBytes\":" + String(OTA_PROVENANCE_MAX_BYTES) +
+        ",\"manifestMaxBytes\":" + String(OTA_MANIFEST_MAX_BYTES) +
+        ",\"framing\":\"v1\",\"chunkMax\":480,"
         "\"flashSizeBytes\":" +
         String(flashSizeBytes) +
         ",\"otaSlotSizeBytes\":" + String(otaSlotSizeBytes) +
@@ -1269,6 +1340,9 @@ Server::runServerOperation(uint16_t connection, const String &operation,
   if (operation == "ota.begin" ||
       (operation == "ota.start" && otaTransport != "wifi"))
     result = beginOta(document.as<JsonObjectConst>(), connection);
+  else if (operation == "ota.provenance" || operation == "ota.manifest")
+    result = stageOtaDocument(document.as<JsonObjectConst>(), connection,
+                              operation == "ota.manifest");
   else if (operation == "ota.resume") {
     const uint32_t session = document["args"]["session"] | 0U;
     if (!otaActive_ || otaOwner_ != 0xffff || session != otaSession_ ||
@@ -1293,6 +1367,8 @@ Server::runServerOperation(uint16_t connection, const String &operation,
         finishOta(document.as<JsonObjectConst>(), connection);
   else if (operation == "ota.abort") {
     abortOta("aborted", "OTA was cancelled", false);
+    if (otaDocumentsOwner_ == connection)
+      clearOtaDocuments();
     result = Result::success(R"({"aborted":true})");
   } else if (operation == "wifi.scan" || operation == "wifi.configure" ||
              operation == "wifi.connect" || operation == "wifi.forget") {
@@ -1389,6 +1465,151 @@ void Server::dispatchOtaData(const QueueMessage &message) {
   publishOtaStatus(payload);
 }
 
+void Server::clearOtaDocuments() {
+  otaProvenance_ = String();
+  otaManifest_ = String();
+  otaProvenanceTotal_ = 0;
+  otaManifestTotal_ = 0;
+  otaDocumentsOwner_ = 0xffff;
+}
+
+// ota.provenance / ota.manifest: {offset, total, data}. Chunks arrive in
+// order; offset 0 starts the document again. Both documents belong to the
+// connection that sends them and are dropped when it disconnects.
+Result Server::stageOtaDocument(JsonObjectConst request,
+                                uint16_t connectionHandle, bool manifest) {
+  if (!hasChannel(config_, CHANNEL_APPLICATION_OTA))
+    return Result::failure("ota_unavailable", "Direct OTA is unavailable");
+  if (otaActive_)
+    return Result::failure("busy", "An OTA session is already active");
+  JsonVariantConst args = request["args"];
+  if (!args["offset"].is<uint32_t>() || !args["total"].is<uint32_t>() ||
+      !args["data"].is<JsonString>())
+    return Result::failure("invalid_args", "offset, total and data are required");
+  const size_t limit =
+      manifest ? OTA_MANIFEST_MAX_BYTES : OTA_PROVENANCE_MAX_BYTES;
+  const size_t offset = args["offset"].as<uint32_t>();
+  const size_t total = args["total"].as<uint32_t>();
+  const JsonString data = args["data"].as<JsonString>();
+  if (total == 0 || total > limit)
+    return Result::failure("invalid_args", manifest
+                                               ? "Manifest size is not allowed"
+                                               : "Provenance size is not allowed");
+  if (data.size() == 0 || offset > total || data.size() > total - offset ||
+      strlen(data.c_str()) != data.size())
+    return Result::failure("invalid_args", "Chunk data is invalid");
+
+  if (otaDocumentsOwner_ != connectionHandle) {
+    if (offset != 0)
+      return Result::failure("invalid_offset", "Start the document at offset 0");
+    clearOtaDocuments();
+    otaDocumentsOwner_ = connectionHandle;
+  }
+  String &buffer = manifest ? otaManifest_ : otaProvenance_;
+  size_t &expected = manifest ? otaManifestTotal_ : otaProvenanceTotal_;
+  if (offset == 0) {
+    buffer = String();
+    expected = 0;
+    if (!buffer.reserve(total))
+      return Result::failure("out_of_memory", "Could not store the document");
+    expected = total;
+  } else if (total != expected || offset != buffer.length()) {
+    return Result::failure("invalid_offset", "Document chunk is out of order");
+  }
+  if (!buffer.concat(data.c_str(), data.size()) ||
+      buffer.length() != offset + data.size()) {
+    buffer = String();
+    expected = 0;
+    return Result::failure("out_of_memory", "Could not store the document");
+  }
+  return Result::success(String("{\"document\":\"") +
+                         (manifest ? "manifest" : "provenance") +
+                         "\",\"received\":" + String(buffer.length()) +
+                         ",\"total\":" + String(expected) + "}");
+}
+
+// Decides whether ota.begin may install this image: it must be the
+// application, or an artifact in the manifest, of a release whose staged
+// provenance a trusted key signed for this product and version. `verified`
+// is false only for an unsigned image a development build allows.
+__attribute__((noinline)) Result
+Server::verifyOtaRelease(const String &component, size_t size,
+                         const String &sha256, uint16_t connectionHandle,
+                         bool &verified) {
+  verified = false;
+  const bool owned = otaDocumentsOwner_ == connectionHandle;
+  if (!owned || otaProvenanceTotal_ == 0 ||
+      otaProvenance_.length() != otaProvenanceTotal_) {
+    if (RADBLE_ALLOW_UNSIGNED_OTA) {
+      Serial.println("[RAD BLE] warning: installing an unsigned image");
+      return Result::success();
+    }
+    return Result::failure("signature_required",
+                           "Send the release provenance with ota.provenance "
+                           "before ota.begin");
+  }
+
+  const OtaVerification &policy = config_.otaVerification;
+  const OtaSigningKey *keys =
+      policy.keys == nullptr ? RAD_FIRMWARE_SIGNING_KEYS : policy.keys;
+  const size_t keyCount =
+      policy.keys == nullptr ? RAD_FIRMWARE_SIGNING_KEY_COUNT : policy.keyCount;
+  provenance::Claims claims;
+  provenance::Check check =
+      provenance::verifyToken(otaProvenance_.c_str(), otaProvenance_.length(),
+                              keys, keyCount, verifyEs256, claims);
+  String deviceType = policy.deviceType == nullptr
+                          ? String(config_.identity.deviceType)
+                          : String(policy.deviceType);
+  deviceType.toLowerCase();
+  if (check.ok)
+    check = provenance::checkClaims(
+        claims, {deviceType.c_str(), policy.hardwareVariant, policy.track,
+                 config_.identity.firmwareVersion, policy.allowDowngrade});
+  if (check.ok && component == "application") {
+    check = provenance::checkApplication(claims, size, sha256.c_str());
+  } else if (check.ok) {
+    if (otaManifestTotal_ == 0 || otaManifest_.length() != otaManifestTotal_)
+      return Result::failure("signature_required",
+                             "Send the release manifest with ota.manifest "
+                             "before ota.begin");
+    uint8_t digest[32];
+    if (!sha256Digest(reinterpret_cast<const uint8_t *>(otaManifest_.c_str()),
+                      otaManifest_.length(), digest))
+      return Result::failure("sha_failed", "Could not hash the manifest");
+    check = provenance::checkManifestArtifact(
+        claims, component.c_str(), otaManifest_.c_str(),
+        otaManifest_.length(), digestHex(digest, sizeof(digest)).c_str(), size,
+        sha256.c_str());
+  }
+  if (!check.ok)
+    return Result::failure(check.code, check.message);
+
+  if (config_.callbacks.otaVerifyHandler != nullptr) {
+    OtaRelease release{};
+    release.component = component.c_str();
+    release.keyId = claims.keyId.c_str();
+    release.track = claims.track.c_str();
+    release.deviceType = claims.deviceType.c_str();
+    release.hardwareVariant = claims.hardwareVariant.c_str();
+    release.kind = claims.kind.c_str();
+    release.version = claims.version.c_str();
+    release.buildSha = claims.buildSha.c_str();
+    release.sha256 = sha256.c_str();
+    release.sizeBytes = size;
+    release.provenance = otaProvenance_.c_str();
+    const Result product =
+        config_.callbacks.otaVerifyHandler(release, config_.context);
+    if (!product.ok)
+      return product;
+  }
+  Serial.printf("[RAD BLE] direct OTA release verified %s %s %s (%s)\n",
+                claims.deviceType.c_str(), claims.version.c_str(),
+                component.c_str(), claims.keyId.c_str());
+  verified = true;
+  return Result::success();
+}
+
 Result Server::beginOta(JsonObjectConst request, uint16_t connectionHandle) {
   if (!hasChannel(config_, CHANNEL_APPLICATION_OTA))
     return Result::failure("ota_unavailable", "Direct OTA is unavailable");
@@ -1407,6 +1628,17 @@ Result Server::beginOta(JsonObjectConst request, uint16_t connectionHandle) {
         hasChannel(config_, CHANNEL_FILESYSTEM_OTA)))
     return Result::failure("unsupported_partition",
                            "Direct OTA component is unavailable");
+
+  // Verify the release before the safety handler stops anything or the
+  // partition is erased.
+  bool verified = false;
+  const Result release =
+      verifyOtaRelease(component, size, sha256, connectionHandle, verified);
+  if (!release.ok) {
+    Serial.printf("[RAD BLE] direct OTA refused code=%s\n",
+                  release.code.c_str());
+    return release;
+  }
 
   if (config_.callbacks.otaSafetyHandler != nullptr) {
     const Result safety = config_.callbacks.otaSafetyHandler(
@@ -1464,6 +1696,8 @@ Result Server::beginOta(JsonObjectConst request, uint16_t connectionHandle) {
   otaExpectedSize_ = size;
   otaReceivedSize_ = 0;
   otaExpectedSha256_ = sha256;
+  otaVerified_ = verified;
+  clearOtaDocuments();
   const String result =
       "{\"session\":" + String(otaSession_) +
       ",\"offset\":0,\"chunkMax\":480,\"size\":" + String(size) +
@@ -1491,6 +1725,10 @@ Result Server::finishOta(JsonObjectConst request, uint16_t connectionHandle) {
   const String actualSha256 = digestHex(digest, sizeof(digest));
   if (actualSha256 != otaExpectedSha256_)
     return abortOta("sha_mismatch", "OTA image SHA-256 did not match", false);
+  // ota.begin bound otaExpectedSha256_ to the signed release.
+  if (!RADBLE_ALLOW_UNSIGNED_OTA && !otaVerified_)
+    return abortOta("signature_required", "OTA image is not a verified release",
+                    false);
   if (otaUsesIdf_) {
     const esp_ota_handle_t completedHandle = otaHandle_;
     otaHandle_ = 0;
@@ -1550,6 +1788,7 @@ void Server::resetOta(bool restoreSafety) {
   otaExpectedSize_ = 0;
   otaReceivedSize_ = 0;
   otaExpectedSha256_.clear();
+  otaVerified_ = false;
   otaPartition_ = nullptr;
   otaHandle_ = 0;
   otaUsesIdf_ = false;
@@ -1835,6 +2074,9 @@ void Server::onDisconnect(uint16_t connectionHandle) {
   responseSessions_.close(connectionHandle);
   ble_npl_hw_exit_critical(critical);
   onStateSubscribe(connectionHandle, 0);
+  // The server task frees the staged documents (taskLoop).
+  if (otaDocumentsOwner_ == connectionHandle)
+    otaDocumentsOwner_ = 0xffff;
   if (otaActive_ && otaOwner_ == connectionHandle) {
     otaOwner_ = 0xffff;
     otaLeaseToken_ = 0;

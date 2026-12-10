@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "name": "Research and Desire BLE Control Protocol",
   "protocolVersion": 1,
-  "libraryVersion": "1.2.2",
+  "libraryVersion": "2.0.0",
   "manufacturer": {
     "name": "Research and Desire",
     "website": "https://www.researchanddesire.com"
@@ -12,7 +12,9 @@
     "deviceNameMaxBytes": 24,
     "streamHeaderBytes": 20,
     "otaFrameHeaderBytes": 14,
-    "otaChunkMaxBytes": 480
+    "otaChunkMaxBytes": 480,
+    "otaProvenanceMaxBytes": 2048,
+    "otaManifestMaxBytes": 4096
   },
   "services": {
     "OSSM": "522b443a-4f53-534d-0001-420badbabe69",
@@ -71,6 +73,8 @@
     "OTA_BEGIN": "ota.begin",
     "OTA_CAPABILITIES": "ota.capabilities",
     "OTA_FINISH": "ota.finish",
+    "OTA_MANIFEST": "ota.manifest",
+    "OTA_PROVENANCE": "ota.provenance",
     "OTA_RESUME": "ota.resume",
     "OTA_START": "ota.start",
     "SENSOR_READ": "sensor.read",
@@ -94,14 +98,15 @@
     "WIFI_STATUS": "wifi.status"
   },
   "errors": [
-    "aborted", "begin_failed", "busy", "crc_mismatch", "hardware_fault",
-    "hardware_unavailable", "image_too_large", "incomplete_image",
+    "aborted", "begin_failed", "busy", "crc_mismatch", "downgrade_refused",
+    "hardware_fault", "hardware_unavailable", "image_too_large", "incomplete_image",
     "invalid_args", "invalid_frame", "invalid_offset", "invalid_request",
     "invalid_session", "invalid_state", "invalid_value", "lease_conflict",
     "lease_expired", "lease_released", "lease_required", "network_failed", "not_ready",
     "ota_not_started", "ota_unavailable", "out_of_memory",
-    "preflight_failed", "resource_unavailable", "resume_timeout",
-    "sha_failed", "sha_mismatch", "storage_failed", "unknown_path", "unsupported",
+    "preflight_failed", "release_mismatch", "resource_unavailable",
+    "resume_timeout", "sha_failed", "sha_mismatch", "signature_invalid",
+    "signature_required", "storage_failed", "unknown_path", "unsupported",
     "unsupported_partition", "verify_failed", "write_failed"
   ]
 }

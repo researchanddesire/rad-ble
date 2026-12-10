@@ -29,3 +29,7 @@ jobs:
         run: pio ci examples/MinimalServer --lib . --board esp32dev -O "platform=espressif32@6.12.0" -O "build_unflags=-std=gnu++11" -O "build_flags=-std=gnu++17"
       - name: Build the example (pioarduino 55.03.311, as RADR)
         run: pio ci examples/MinimalServer --lib . --board esp32dev -O "platform=https://github.com/pioarduino/platform-espressif32/releases/download/55.03.311/platform-espressif32.zip"
+      - name: Build the direct OTA example (espressif32 6.12.0)
+        run: pio ci examples/DirectOtaServer --lib . --board esp32dev -O "platform=espressif32@6.12.0" -O "build_unflags=-std=gnu++11" -O "build_flags=-std=gnu++17"
+      - name: Build the direct OTA example (pioarduino 55.03.311)
+        run: pio ci examples/DirectOtaServer --lib . --board esp32dev -O "platform=https://github.com/pioarduino/platform-espressif32/releases/download/55.03.311/platform-espressif32.zip"

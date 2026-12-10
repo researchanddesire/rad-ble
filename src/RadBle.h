@@ -5,6 +5,7 @@
 #include <NimBLEDevice.h>
 #include <esp_ota_ops.h>
 
+#include "RadBleOtaProvenance.h"
 #include "RadBleProtocol.generated.h"
 #include "RadBleResponse.h"
 
@@ -116,6 +117,27 @@ using LeaseReleaseHandler = void (*)(void *context);
 using StreamSafetyHandler = Result (*)(const char *path, uint16_t rateHz,
                                        void *context);
 
+// A signed release that direct OTA is about to install. Pointers are valid
+// only during the OtaVerifyHandler call.
+struct OtaRelease {
+  const char *component;        // "application" or "filesystem"
+  const char *keyId;            // provenance key that signed the release
+  const char *track;            // "main" or "staging"
+  const char *deviceType;
+  const char *hardwareVariant;  // empty when the provenance names none
+  const char *kind;             // "firmware" or "migration"
+  const char *version;
+  const char *buildSha;
+  const char *sha256;           // of the image being written
+  size_t sizeBytes;
+  const char *provenance;       // the compact JWS, e.g. to keep as pending
+};
+
+// Called at ota.begin after the library has verified the release signature,
+// device type, variant and version, before the product's otaSafetyHandler.
+// Return a failure to refuse the release.
+using OtaVerifyHandler = Result (*)(const OtaRelease &release, void *context);
+
 struct Identity {
   const char *deviceType;
   const char *deviceName;
@@ -136,6 +158,31 @@ struct Callbacks {
   StreamSafetyHandler streamSafetyHandler;
   // Optional full State read value; snapshotHandler still supplies compact notifications.
   SnapshotHandler readSnapshotHandler;
+  // Optional extra check on a verified direct OTA release.
+  OtaVerifyHandler otaVerifyHandler;
+};
+
+// Which releases direct OTA installs. Every image must come with the signed
+// provenance of a release for this product (see README "Direct OTA"). The
+// defaults need no product code: the R+D release keys and the identity's
+// device type.
+struct OtaVerification {
+  // Trusted provenance keys; null uses RAD_FIRMWARE_SIGNING_KEYS.
+  const OtaSigningKey *keys = nullptr;
+  size_t keyCount = 0;
+  // Provenance deviceType to accept; null uses identity.deviceType
+  // (compared without case: "OSSM" accepts "ossm").
+  const char *deviceType = nullptr;
+  // Provenance hardwareVariant to accept ("v1", "v2", "r2", "r8",
+  // "default"); null accepts any variant of the device type.
+  const char *hardwareVariant = nullptr;
+  // Release track to accept ("main" or "staging"); null accepts releases of
+  // either key. A production build that sets "main" cannot be moved to the
+  // staging track over Bluetooth.
+  const char *track = nullptr;
+  // Install signed releases older than identity.firmwareVersion. Off: an
+  // older release can lack fixes the running one has.
+  bool allowDowngrade = false;
 };
 
 // Stack of the server task when Config::taskStackBytes is 0. Device handlers
@@ -154,6 +201,7 @@ struct Config {
   Callbacks callbacks;
   void *context;
   uint32_t taskStackBytes = 0;  // 0 = DEFAULT_TASK_STACK_BYTES
+  OtaVerification otaVerification{};
 };
 
 class Server {
@@ -200,6 +248,12 @@ private:
   String deviceNameJson() const;
   String deviceIdentityJson() const;
   Result beginOta(JsonObjectConst request, uint16_t connectionHandle);
+  Result stageOtaDocument(JsonObjectConst request, uint16_t connectionHandle,
+                          bool manifest);
+  Result verifyOtaRelease(const String &component, size_t size,
+                          const String &sha256, uint16_t connectionHandle,
+                          bool &verified);
+  void clearOtaDocuments();
   Result finishOta(JsonObjectConst request, uint16_t connectionHandle);
   Result abortOta(const char *code, const char *message,
                   bool publishStatus = true);
@@ -286,6 +340,14 @@ private:
   bool otaUsesIdf_ = false;
   void *otaShaContext_ = nullptr;
   uint32_t otaResumeExpiresAt_ = 0;
+  // Signed provenance and manifest for the next ota.begin, staged in chunks
+  // by the connection in otaDocumentsOwner_ (cleared by onDisconnect).
+  String otaProvenance_;
+  String otaManifest_;
+  size_t otaProvenanceTotal_ = 0;
+  size_t otaManifestTotal_ = 0;
+  volatile uint16_t otaDocumentsOwner_ = 0xffff;
+  bool otaVerified_ = false;
 };
 
 } // namespace radble
