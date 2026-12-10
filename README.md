@@ -123,7 +123,15 @@ never set it in a staging or production profile.
 Request envelope parsing lives in `src/RadBleRequest.h` and release
 verification in `src/RadBleOtaProvenance.h`; both have host tests in
 `tests/native` (the provenance suite links OpenSSL). Run them with `ARDUINOJSON_INCLUDE=<dir with ArduinoJson.h>
-python3 -m unittest discover -s tests`; CI downloads the header.
+python3 -m unittest discover -s tests`; CI downloads the header and checks its
+SHA-256 (`.github/ci/fetch-arduinojson.sh`).
+
+CI and release workflows pin every action to a commit, install PlatformIO only
+from hashed requirements (`.github/ci/requirements.txt`, regenerated from
+`requirements.in` with `uv pip compile --generate-hashes`) and pin the ESP32
+platforms and ArduinoJson. A `v*` tag publishes a release only if it points at
+a commit on `main` and matches the version in `library.json`; the release
+carries a `SHA256SUMS` file.
 
 ## Protocol contract
 
