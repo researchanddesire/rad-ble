@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 
@@ -16,7 +17,36 @@ def load_manifest() -> dict:
     return json.loads(MANIFEST.read_text())
 
 
+IDENTIFIER = re.compile(r"[A-Z][A-Z0-9_]*")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+SUFFIX = re.compile(r"[0-9a-f]{4}")
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?")
+
+
+def require(pattern: re.Pattern, value: object, what: str) -> str:
+    """Values written into C++ source must not be able to end a literal or name."""
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise SystemExit(f"invalid {what} in manifest: {value!r}")
+    return value
+
+
+def require_int(value: object, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise SystemExit(f"invalid {what} in manifest: {value!r}")
+    return value
+
+
 def cpp_header(data: dict) -> str:
+    for name, uuid in data["services"].items():
+        require(IDENTIFIER, name, "service name")
+        require(UUID, uuid, f"service UUID for {name}")
+    for name, item in data["characteristics"].items():
+        require(IDENTIFIER, name, "characteristic name")
+        require(SUFFIX, item["suffix"], f"suffix for {name}")
+    require(VERSION, data["libraryVersion"], "libraryVersion")
+    require_int(data["protocolVersion"], "protocolVersion")
+    for key, value in data["limits"].items():
+        require_int(value, f"limit {key}")
     services = "\n".join(
         f'inline constexpr char {name}_SERVICE_UUID[] = "{uuid}";'
         for name, uuid in data["services"].items()

@@ -1,9 +1,11 @@
 #include "RadBle.h"
+#include "RadBleGuards.h"
 #include "RadBleRequest.h"
 
 #include <Preferences.h>
 #include <Update.h>
 #include <WiFi.h>
+#include <algorithm>
 #include <ctype.h>
 #include <esp_flash.h>
 #include <esp_heap_caps.h>
@@ -105,6 +107,14 @@ const char *capabilityName(uint8_t bit) {
   return bit < sizeof(names) / sizeof(names[0]) ? names[bit] : "unknown";
 }
 
+// Messages from the NimBLE host task to the server task. Connects and
+// disconnects are applied on the server task so that lease, OTA and stream
+// state has one writer.
+enum ControlKind : uint8_t {
+  CONTROL_CONNECT = 1,
+  CONTROL_DISCONNECT = 2,
+};
+
 class WriteCallbacks final : public NimBLECharacteristicCallbacks {
 public:
   WriteCallbacks(Server *owner, uint8_t kind) : owner_(owner), kind_(kind) {}
@@ -114,6 +124,10 @@ public:
     const auto value = characteristic->getValue();
     owner_->enqueue(kind_, connection.getConnHandle(), value.data(),
                     value.size());
+    // NimBLE stores every write as the readable value before this callback
+    // runs. Readers of the device name and OTA control characteristics expect
+    // the device's own value, never the last client's bytes.
+    owner_->restoreReadableValue(kind_, characteristic);
   }
 
 private:
@@ -252,6 +266,44 @@ bool rejectConfig(const char *reason) {
   return false;
 }
 
+// NimBLE grows a value with realloc outside its lock, and setValue first sets
+// the length to zero. Values the server task rewrites get their full size
+// once, here, so later writes never move the buffer under a read the host
+// task is serving. `filler` must hold MAX_MESSAGE_BYTES bytes.
+void reserveValueCapacity(NimBLECharacteristic *characteristic,
+                          const uint8_t *filler) {
+  if (characteristic == nullptr)
+    return;
+  const NimBLEAttValue current = characteristic->getValue();
+  const size_t capacity =
+      std::min<size_t>(MAX_MESSAGE_BYTES, current.max_size());
+  characteristic->setValue(filler, capacity);
+  characteristic->setValue(current.data(), current.size());
+}
+
+// op and path are client text: printable ASCII only and cut short, so a
+// client cannot forge log lines (the rig reads health lines from serial).
+// Out of line so the buffers are not on the stack under a product handler.
+__attribute__((noinline)) void logRequest(uint16_t connection, uint32_t id,
+                                          const String &operation,
+                                          const char *path) {
+  char operationLog[guard::LOG_FIELD_MAX_CHARS + 1];
+  char pathLog[guard::LOG_FIELD_MAX_CHARS + 1];
+  guard::logSafe(operation.c_str(), operation.length(), operationLog,
+                 sizeof(operationLog));
+  guard::logSafe(path, path == nullptr ? 0 : strlen(path), pathLog,
+                 sizeof(pathLog));
+  Serial.printf("[RAD BLE] request conn=%u id=%lu op=%s path=%s\n",
+                connection, static_cast<unsigned long>(id), operationLog,
+                pathLog);
+}
+
+#ifdef RADBLE_VERBOSE_LOG
+constexpr bool VERBOSE_LOG = true;
+#else
+constexpr bool VERBOSE_LOG = false;
+#endif
+
 bool validateChannelCapability(const Config &config, Channel channel,
                                Capability capability, const char *name) {
   if (!hasChannel(config, channel) ||
@@ -272,7 +324,16 @@ String loadDeviceName(const char *fallback) {
     return defaultName;
   const String value = preferences.getString("deviceName", defaultName);
   preferences.end();
-  return value.isEmpty() ? defaultName : value;
+  if (value.isEmpty())
+    return defaultName;
+  // Stored names went through the same checks when they were written; a value
+  // that fails them now did not come from this library.
+  if (guard::checkDeviceName(value.c_str(), value.length()) !=
+      guard::NameCheck::Ok) {
+    Serial.println("[RAD BLE] stored device name is invalid; using the default");
+    return defaultName;
+  }
+  return value;
 }
 
 bool persistDeviceName(const String &name) {
@@ -293,6 +354,15 @@ struct Server::QueueMessage {
   uint8_t data[MAX_MESSAGE_BYTES];
 };
 
+struct Server::ControlMessage {
+  uint16_t connectionHandle;
+  uint8_t kind;
+};
+
+// Room for a connect and a disconnect from every possible link.
+static constexpr UBaseType_t CONTROL_QUEUE_DEPTH =
+    2 * MYNEWT_VAL(BLE_MAX_CONNECTIONS) + 2;
+
 Result Result::success(const String &resultJson) {
   return Result{true, "", "", resultJson};
 }
@@ -304,6 +374,8 @@ Result Result::failure(const char *code, const char *message) {
 Server::Server() { stateSubscribers_.fill(BLE_HS_CONN_HANDLE_NONE); }
 
 bool Server::begin(NimBLEServer *server, const Config &config) {
+  if (begun_)
+    return rejectConfig("begin() runs once per boot; restart to reinitialise");
   if (server == nullptr)
     return rejectConfig("server is required");
   if (config.callbacks.commandHandler == nullptr)
@@ -321,6 +393,8 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   if (hasChannel(config, CHANNEL_FILESYSTEM_OTA) &&
       !hasChannel(config, CHANNEL_APPLICATION_OTA))
     return rejectConfig("filesystem OTA requires application OTA");
+  if (config.queueDepth == 1 || config.queueDepth > 64)
+    return rejectConfig("queueDepth must be 0 (default) or 2..64");
   if (!validateChannelCapability(config, CHANNEL_SENSOR_STREAM,
                                  CAP_SENSOR_STREAM, "sensorStream") ||
       !validateChannelCapability(config, CHANNEL_BUTTON, CAP_BUTTON,
@@ -357,15 +431,23 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
         "surface channels are disabled by RADBLE_OMIT_SURFACE_CHARACTERISTICS");
 #endif
 
+  // Characteristics and callbacks created below cannot be created twice.
+  begun_ = true;
   server_ = server;
   config_ = config;
   deviceName_ = loadDeviceName(config_.identity.deviceName == nullptr
                                    ? config_.identity.deviceType
                                    : config_.identity.deviceName);
-  queue_ = xQueueCreate(16, sizeof(QueueMessage));
-  overflowQueue_ = xQueueCreate(16, sizeof(QueueMessage));
-  if (queue_ == nullptr || overflowQueue_ == nullptr)
+  queueDepth_ =
+      config_.queueDepth == 0 ? DEFAULT_QUEUE_DEPTH : config_.queueDepth;
+  queue_ = xQueueCreate(queueDepth_, sizeof(QueueMessage));
+  overflowQueue_ = xQueueCreate(queueDepth_, sizeof(QueueMessage));
+  controlQueue_ = xQueueCreate(CONTROL_QUEUE_DEPTH, sizeof(ControlMessage));
+  if (queue_ == nullptr || overflowQueue_ == nullptr ||
+      controlQueue_ == nullptr) {
+    freeQueues();
     return false;
+  }
 
   service_ = server_->getServiceByUUID(config_.identity.serviceUuid);
   if (service_ == nullptr)
@@ -401,7 +483,7 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
     deviceNameCharacteristic_->setCallbacks(
         new WriteCallbacks(this, QUEUE_DEVICE_NAME));
   }
-  deviceNameCharacteristic_->setValue(deviceNameJson().c_str());
+  refreshDeviceNameCharacteristics(false);
 
   characteristicUuid(config_.identity.serviceUuid,
                      DEVICE_IDENTITY_CHARACTERISTIC_SUFFIX,
@@ -573,18 +655,20 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
     characteristicUuid(config_.identity.serviceUuid,
                        OTA_CONTROL_CHARACTERISTIC_SUFFIX,
                        characteristicUuidValue);
-    auto *otaControl = service_->createCharacteristic(
+    otaControlCharacteristic_ = service_->createCharacteristic(
         characteristicUuidValue,
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
             NIMBLE_PROPERTY::INDICATE,
         MAX_MESSAGE_BYTES);
-    const String otaControlValue =
+    // Fixed from here on: the host task restores it after every write.
+    otaControlValue_ =
         String("{\"available\":true,\"framing\":\"v1\","
                "\"chunkMax\":480,\"components\":[\"application\"") +
         (hasChannel(config_, CHANNEL_FILESYSTEM_OTA) ? ",\"filesystem\"]}"
                                                      : "]}");
-    otaControl->setValue(otaControlValue.c_str());
-    otaControl->setCallbacks(new WriteCallbacks(this, QUEUE_OTA_CONTROL));
+    otaControlCharacteristic_->setValue(otaControlValue_.c_str());
+    otaControlCharacteristic_->setCallbacks(
+        new WriteCallbacks(this, QUEUE_OTA_CONTROL));
 
     characteristicUuid(config_.identity.serviceUuid,
                        OTA_DATA_CHARACTERISTIC_SUFFIX, characteristicUuidValue);
@@ -652,6 +736,25 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   }
 
   refreshSnapshots();
+
+  // Full-size buffers for the values the server task rewrites (see
+  // reserveValueCapacity). The response value was sized above. Optional
+  // surface values stay as they are: they are small and reach their size
+  // within the first refreshes, and reserving them costs about 0.5 KB each.
+  memset(responseFrame_.bytes, ' ', MAX_MESSAGE_BYTES);
+  const auto *filler = reinterpret_cast<const uint8_t *>(responseFrame_.bytes);
+  for (NimBLECharacteristic *characteristic :
+       {protocolInfoCharacteristic_, deviceNameCharacteristic_,
+        deviceIdentityCharacteristic_, eventCharacteristic_,
+        surfaces_[static_cast<size_t>(Surface::State)],
+        surfaces_[static_cast<size_t>(Surface::Essential)],
+        streamCharacteristic_, otaControlCharacteristic_,
+        otaStatusCharacteristic_})
+    reserveValueCapacity(characteristic, filler);
+
+  const auto critical = ble_npl_hw_enter_critical();
+  accepting_ = true;
+  ble_npl_hw_exit_critical(critical);
   running_ = true;
   TaskHandle_t taskHandle = nullptr;
   taskStackBytes_ = config_.taskStackBytes == 0 ? DEFAULT_TASK_STACK_BYTES
@@ -660,6 +763,7 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   if (xTaskCreate(taskEntry, "rad-ble-v1", taskStackBytes_, this, 2,
                   &taskHandle) != pdPASS) {
     running_ = false;
+    end();
     return false;
   }
   taskHandle_ = taskHandle;
@@ -710,21 +814,49 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
 void Server::end() {
   running_ = false;
   const auto critical = ble_npl_hw_enter_critical();
+  accepting_ = false;
   stateSubscribers_.fill(BLE_HS_CONN_HANDLE_NONE);
   responseSessions_.closeAll();
   ble_npl_hw_exit_critical(critical);
   releaseLeaseOutputs();
-  if (taskHandle_ == nullptr ||
+  // Called from a handler on the server task: the task leaves its loop after
+  // this request. Its queues stay allocated; nothing else frees them safely.
+  if (taskHandle_ != nullptr &&
       xTaskGetCurrentTaskHandle() == static_cast<TaskHandle_t>(taskHandle_))
     return;
-  const uint32_t deadline = millis() + 2000U;
+  // A product handler (Wi-Fi scan, display work) can take a few seconds.
+  const uint32_t deadline = millis() + 5000U;
   while (taskHandle_ != nullptr && !deadlinePassed(millis(), deadline))
     vTaskDelay(pdMS_TO_TICKS(10));
   if (taskHandle_ != nullptr) {
-    Serial.println("[RAD BLE] forcing server task shutdown");
+    // Last resort: the task may be holding a product lock. Say so loudly.
+    Serial.println("[RAD BLE] server task did not stop within 5 s; deleting it");
     vTaskDelete(static_cast<TaskHandle_t>(taskHandle_));
     taskHandle_ = nullptr;
   }
+  freeQueues();
+}
+
+void Server::freeQueues() {
+  // Wait for host-task writers that passed the accepting_ check.
+  for (uint8_t attempt = 0; attempt < 100; ++attempt) {
+    const auto critical = ble_npl_hw_enter_critical();
+    const bool idle = enqueueInFlight_ == 0;
+    ble_npl_hw_exit_critical(critical);
+    if (idle)
+      break;
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  const auto critical = ble_npl_hw_enter_critical();
+  void *queues[] = {queue_, overflowQueue_, controlQueue_};
+  queue_ = nullptr;
+  overflowQueue_ = nullptr;
+  controlQueue_ = nullptr;
+  queueShares_.reset();
+  ble_npl_hw_exit_critical(critical);
+  for (void *queue : queues)
+    if (queue != nullptr)
+      vQueueDelete(static_cast<QueueHandle_t>(queue));
 }
 
 const char *Server::serviceUuid() const { return config_.identity.serviceUuid; }
@@ -782,8 +914,17 @@ String Server::deviceIdentityJson() const {
 }
 
 void Server::refreshDeviceNameCharacteristics(bool notify) {
+  const String nameValue = deviceNameJson();
+  const auto critical = ble_npl_hw_enter_critical();
+  if (nameValue.length() < DEVICE_NAME_VALUE_BYTES) {
+    memcpy(deviceNameValue_, nameValue.c_str(), nameValue.length());
+    deviceNameValueLength_ = static_cast<uint16_t>(nameValue.length());
+  } else {
+    deviceNameValueLength_ = 0;
+  }
+  ble_npl_hw_exit_critical(critical);
   if (deviceNameCharacteristic_ != nullptr) {
-    deviceNameCharacteristic_->setValue(deviceNameJson().c_str());
+    deviceNameCharacteristic_->setValue(nameValue.c_str());
     if (notify)
       deviceNameCharacteristic_->notify();
   }
@@ -791,6 +932,51 @@ void Server::refreshDeviceNameCharacteristics(bool notify) {
     protocolInfoCharacteristic_->setValue(protocolInfoJson().c_str());
   if (deviceIdentityCharacteristic_ != nullptr)
     deviceIdentityCharacteristic_->setValue(deviceIdentityJson().c_str());
+}
+
+void Server::restoreReadableValue(uint8_t kind,
+                                  NimBLECharacteristic *characteristic) {
+  if (characteristic == nullptr)
+    return;
+  if (kind == QUEUE_OTA_CONTROL && characteristic == otaControlCharacteristic_) {
+    characteristic->setValue(otaControlValue_.c_str());
+    return;
+  }
+  if (kind != QUEUE_DEVICE_NAME || characteristic != deviceNameCharacteristic_)
+    return;
+  uint8_t value[DEVICE_NAME_VALUE_BYTES];
+  const auto critical = ble_npl_hw_enter_critical();
+  const uint16_t length = deviceNameValueLength_;
+  memcpy(value, deviceNameValue_, length);
+  ble_npl_hw_exit_critical(critical);
+  if (length > 0)
+    characteristic->setValue(value, length);
+}
+
+// Replaces the name in the advertising data instead of appending another
+// name field, which NimBLE's setName does. The scan response cannot be read
+// back from NimBLE 2.4.0, so a product that keeps its name there rebuilds
+// its advertising itself (the OSSM does on disconnect).
+void Server::updateAdvertisedName() {
+  auto *advertising = NimBLEDevice::getAdvertising();
+  if (advertising == nullptr)
+    return;
+  NimBLEAdvertisementData data = advertising->getAdvertisementData();
+  bool hadName = false;
+  while (data.removeData(BLE_HS_ADV_TYPE_COMP_NAME) ||
+         data.removeData(BLE_HS_ADV_TYPE_INCOMP_NAME))
+    hadName = true;
+  if (!hadName)
+    return;
+  // Flags, a 128-bit service UUID and a long name do not all fit in 31 bytes.
+  // Advertise as much of the name as fits; connected clients read all of it.
+  const size_t used = data.getPayload().size();
+  const size_t room =
+      used + 2 < BLE_HS_ADV_MAX_SZ ? BLE_HS_ADV_MAX_SZ - used - 2 : 0;
+  const std::string name(deviceName_.c_str());
+  if (room > 0)
+    data.setName(name.substr(0, room), name.size() <= room);
+  advertising->setAdvertisementData(data);
 }
 
 Result Server::handleDeviceName(JsonObjectConst request) {
@@ -814,7 +1000,10 @@ Result Server::handleDeviceName(JsonObjectConst request) {
       requested = config_.identity.deviceType;
   }
 
-  if (requested.length() > DEVICE_NAME_MAX_BYTES) {
+  unsigned char badByte = 0;
+  const guard::NameCheck check =
+      guard::checkDeviceName(requested.c_str(), requested.length(), &badByte);
+  if (check == guard::NameCheck::TooLong) {
     Serial.printf(
         "[RAD BLE] device name rejected code=invalid_value bytes=%u max=%u\n",
         static_cast<unsigned>(requested.length()),
@@ -822,31 +1011,33 @@ Result Server::handleDeviceName(JsonObjectConst request) {
     return Result::failure("invalid_value",
                            "Device name exceeds the 24-byte limit");
   }
-  for (size_t index = 0; index < requested.length(); ++index) {
-    const unsigned char value = requested[index];
-    if (!(isalnum(value) || value == ' ' || value == '-' || value == '_' ||
-          value == '.')) {
-      Serial.printf(
-          "[RAD BLE] device name rejected code=invalid_value byte=%u\n",
-          static_cast<unsigned>(value));
-      return Result::failure("invalid_value",
-                             "Device name allows letters, numbers, spaces, "
-                             "dot, dash, and underscore");
-    }
+  if (check != guard::NameCheck::Ok) {
+    Serial.printf(
+        "[RAD BLE] device name rejected code=invalid_value byte=%u\n",
+        static_cast<unsigned>(badByte));
+    return Result::failure("invalid_value",
+                           "Device name allows letters, numbers, spaces, "
+                           "dot, dash, and underscore");
   }
 
   const String previous = deviceName_;
   if (requested != previous) {
+    const uint32_t now = millis();
+    if (!renameLimiter_.allow(now)) {
+      Serial.println("[RAD BLE] device name rejected code=busy reason=rate");
+      return Result::failure("busy",
+                             "The device name changed moments ago; try "
+                             "again in a few seconds");
+    }
     if (!persistDeviceName(requested)) {
       Serial.println("[RAD BLE] device name rejected code=storage_failed");
       return Result::failure("storage_failed",
                              "Could not persist the device name");
     }
+    renameLimiter_.accepted(now);
     deviceName_ = requested;
     NimBLEDevice::setDeviceName(deviceName_.c_str());
-    auto *advertising = NimBLEDevice::getAdvertising();
-    if (advertising != nullptr)
-      advertising->setName(deviceName_.c_str());
+    updateAdvertisedName();
     refreshDeviceNameCharacteristics(true);
     Serial.printf(
         "[RAD BLE] device name changed old=\"%s\" new=\"%s\" source=ble\n",
@@ -873,21 +1064,79 @@ Result Server::handleDeviceName(JsonObjectConst request) {
 
 bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
                      const uint8_t *data, size_t length) {
-  if (data == nullptr || !fitsRequestQueue(length) || queue_ == nullptr) {
+  if (data == nullptr || !fitsRequestQueue(length))
+    return false;
+  // With one client connected this is first come, first served. With several,
+  // each client that does not hold the lease gets at most half of each queue
+  // and the lease holder keeps the last free slot (guard::QueueShares).
+  const size_t connections =
+      server_ == nullptr ? 1 : server_->getConnectedCount();
+  const bool leaseHolder = connectionHandle == leaseOwner_;
+  auto critical = ble_npl_hw_enter_critical();
+  if (!accepting_ || queue_ == nullptr) {
+    ble_npl_hw_exit_critical(critical);
     return false;
   }
+  // end() does not free the queues while a writer is in flight.
+  ++enqueueInFlight_;
+  const auto mainQueue = static_cast<QueueHandle_t>(queue_);
+  const auto overflowQueue = static_cast<QueueHandle_t>(overflowQueue_);
+  ble_npl_hw_exit_critical(critical);
+
+  const size_t mainFree = uxQueueSpacesAvailable(mainQueue);
+  const size_t overflowFree = uxQueueSpacesAvailable(overflowQueue);
+  critical = ble_npl_hw_enter_critical();
+  const guard::Route route =
+      queueShares_.admit(connectionHandle, leaseHolder, connections, mainFree,
+                         overflowFree, queueDepth_);
+  if (route == guard::Route::Drop)
+    --enqueueInFlight_;
+  ble_npl_hw_exit_critical(critical);
+  if (route == guard::Route::Drop)
+    return false;
+  const QueueHandle_t target =
+      route == guard::Route::Main ? mainQueue : overflowQueue;
+
   QueueMessage message{};
   message.session = responseSession(connectionHandle, true);
-  if (!message.session)
+  bool queued = false;
+  if (message.session) {
+    message.kind = kind;
+    message.connectionHandle = connectionHandle;
+    message.length = static_cast<uint16_t>(length);
+    memcpy(message.data, data, length);
+    queued = xQueueSend(target, &message, 0) == pdTRUE;
+  }
+  critical = ble_npl_hw_enter_critical();
+  if (!queued)
+    queueShares_.release(connectionHandle, route);
+  --enqueueInFlight_;
+  ble_npl_hw_exit_critical(critical);
+  return queued;
+}
+
+void Server::releaseShare(uint16_t connectionHandle, guard::Route route) {
+  const auto critical = ble_npl_hw_enter_critical();
+  queueShares_.release(connectionHandle, route);
+  ble_npl_hw_exit_critical(critical);
+}
+
+bool Server::postControl(uint16_t connectionHandle, uint8_t kind) {
+  auto critical = ble_npl_hw_enter_critical();
+  if (!accepting_ || controlQueue_ == nullptr) {
+    ble_npl_hw_exit_critical(critical);
     return false;
-  message.kind = kind;
-  message.connectionHandle = connectionHandle;
-  message.length = static_cast<uint16_t>(length);
-  memcpy(message.data, data, length);
-  if (xQueueSend(static_cast<QueueHandle_t>(queue_), &message, 0) == pdTRUE)
-    return true;
-  return xQueueSend(static_cast<QueueHandle_t>(overflowQueue_), &message, 0) ==
-         pdTRUE;
+  }
+  ++enqueueInFlight_;
+  void *target = controlQueue_;
+  ble_npl_hw_exit_critical(critical);
+  const ControlMessage message{connectionHandle, kind};
+  const bool queued =
+      xQueueSend(static_cast<QueueHandle_t>(target), &message, 0) == pdTRUE;
+  critical = ble_npl_hw_enter_critical();
+  --enqueueInFlight_;
+  ble_npl_hw_exit_critical(critical);
+  return queued;
 }
 
 void Server::taskEntry(void *parameter) {
@@ -897,26 +1146,48 @@ void Server::taskEntry(void *parameter) {
 void Server::taskLoop() {
   QueueMessage message{};
   while (running_) {
-    bool handled = false;
-    while (xQueueReceive(static_cast<QueueHandle_t>(queue_), &message, 0) ==
-           pdTRUE) {
+    bool handled = processControl();
+    // Messages waiting when this pass began; bounds deferForLeaseHolder.
+    size_t deferBudget =
+        uxQueueMessagesWaiting(static_cast<QueueHandle_t>(queue_));
+    while (running_ && xQueueReceive(static_cast<QueueHandle_t>(queue_),
+                                     &message, 0) == pdTRUE) {
+      if (deferForLeaseHolder(message, deferBudget))
+        continue;
+      releaseShare(message.connectionHandle, guard::Route::Main);
+      // A disconnect that happened before this message is applied first.
+      processControl();
+      handled = true;
       if (message.session != responseSession(message.connectionHandle))
         continue;
       currentResponseSession_ = message.session;
       dispatch(message);
-      handled = true;
+      // Lease expiry, OTA resume expiry and snapshots must not wait for the
+      // queue to drain: a busy queue would otherwise hold outputs past the
+      // lease TTL.
+      runTimers();
     }
-    while (xQueueReceive(static_cast<QueueHandle_t>(overflowQueue_), &message,
+    while (running_ &&
+           xQueueReceive(static_cast<QueueHandle_t>(overflowQueue_), &message,
                          0) == pdTRUE) {
+      releaseShare(message.connectionHandle, guard::Route::Overflow);
+      processControl();
+      handled = true;
       if (message.session != responseSession(message.connectionHandle))
         continue;
       currentResponseSession_ = message.session;
       if (message.kind == QUEUE_OTA_DATA) {
         publishOtaStatus(
             R"({"stage":"failed","ok":false,"code":"busy","message":"BLE command queue is saturated"})");
-        handled = true;
+        runTimers();
         continue;
       }
+      // Writes to these characteristics also leave the client's bytes as the
+      // readable value; put the device's own value back.
+      if (message.kind == QUEUE_DEVICE_NAME)
+        refreshDeviceNameCharacteristics(false);
+      else if (message.kind == QUEUE_OTA_CONTROL)
+        restoreReadableValue(QUEUE_OTA_CONTROL, otaControlCharacteristic_);
       JsonDocument document;
       uint32_t id = 0;
       if (deserializeJson(document, message.data, message.length) ==
@@ -925,24 +1196,67 @@ void Server::taskLoop() {
       if (!replayResponse(message.connectionHandle, id))
         sendStage(message.connectionHandle, id, "failed", false, "busy",
                   "BLE command queue is saturated", "{}", "", "");
-      handled = true;
+      runTimers();
     }
     if (handled)
       checkStackHeadroom();
-    expireLease();
-    expireOtaResume();
-    // onDisconnect only drops the owner; free the staged documents here, on
-    // the task that writes them.
-    if (otaDocumentsOwner_ == 0xffff &&
-        (otaProvenanceTotal_ != 0 || otaManifestTotal_ != 0))
-      clearOtaDocuments();
-    if (millis() - lastRefreshAt_ >= 250)
-      refreshSnapshots();
-    publishScheduledStream();
+    runTimers();
     vTaskDelay(handled ? 1 : pdMS_TO_TICKS(20));
   }
+  processControl();
   taskHandle_ = nullptr;
   vTaskDelete(nullptr);
+}
+
+void Server::runTimers() {
+  expireLease();
+  expireOtaResume();
+  // onDisconnect only drops the owner; free the staged documents here, on
+  // the task that writes them.
+  if (otaDocumentsOwner_ == 0xffff &&
+      (otaProvenanceTotal_ != 0 || otaManifestTotal_ != 0))
+    clearOtaDocuments();
+  if (millis() - lastRefreshAt_ >= 250)
+    refreshSnapshots();
+  publishScheduledStream();
+}
+
+// With more than one client connected, the lease holder's queued messages go
+// ahead of everyone else's: a message from another client is moved to the
+// back of the queue while the holder has messages waiting. The holder's own
+// messages keep their order, and so do each other client's. `budget` caps
+// the moves per pass.
+bool Server::deferForLeaseHolder(const QueueMessage &message, size_t &budget) {
+  const uint16_t holder = leaseOwner_;
+  if (budget == 0 || holder == 0xffff ||
+      message.connectionHandle == holder || server_ == nullptr ||
+      server_->getConnectedCount() < 2)
+    return false;
+  --budget;
+  const auto critical = ble_npl_hw_enter_critical();
+  const bool holderWaiting = queueShares_.pendingMain(holder) > 0;
+  ble_npl_hw_exit_critical(critical);
+  return holderWaiting &&
+         xQueueSendToBack(static_cast<QueueHandle_t>(queue_), &message, 0) ==
+             pdTRUE;
+}
+
+bool Server::processControl() {
+  if (controlQueue_ == nullptr)
+    return false;
+  ControlMessage control{};
+  bool handled = false;
+  while (xQueueReceive(static_cast<QueueHandle_t>(controlQueue_), &control,
+                       0) == pdTRUE) {
+    handled = true;
+    if (control.kind == CONTROL_DISCONNECT)
+      handleDisconnect(control.connectionHandle);
+    else if (control.kind == CONTROL_CONNECT)
+      // Connection handles are not published: they identify clients to
+      // every subscriber.
+      publishEvent(R"({"event":"ble.connected"})");
+  }
+  return handled;
 }
 
 void Server::checkStackHeadroom() {
@@ -963,6 +1277,13 @@ void Server::dispatch(const QueueMessage &message) {
     return;
   }
   dispatchRequest(message);
+  // The write that carried this request also replaced the readable value.
+  // The host task already put it back; do it again here in case that raced
+  // with a rename.
+  if (message.kind == QUEUE_DEVICE_NAME)
+    refreshDeviceNameCharacteristics(false);
+  else if (message.kind == QUEUE_OTA_CONTROL)
+    restoreReadableValue(QUEUE_OTA_CONTROL, otaControlCharacteristic_);
 }
 
 void Server::dispatchRequest(const QueueMessage &message) {
@@ -1020,9 +1341,7 @@ void Server::dispatchRequest(const QueueMessage &message) {
   }
   document["op"] = operation;
 
-  Serial.printf("[RAD BLE] request conn=%u id=%lu op=%s path=%s\n",
-                message.connectionHandle, static_cast<unsigned long>(id),
-                operation.c_str(), String(document["path"] | "").c_str());
+  logRequest(message.connectionHandle, id, operation, document["path"] | "");
   Serial.printf("[RAD BLE] receipt id=%lu\n", static_cast<unsigned long>(id));
 
   if (handleBuiltInRequest(message.connectionHandle, id, operation, document))
@@ -1344,8 +1663,11 @@ Server::runServerOperation(uint16_t connection, const String &operation,
     result = stageOtaDocument(document.as<JsonObjectConst>(), connection,
                               operation == "ota.manifest");
   else if (operation == "ota.resume") {
+    // The resume key was returned only to the client that began the update.
     const uint32_t session = document["args"]["session"] | 0U;
+    const uint32_t resumeKey = document["args"]["resumeKey"] | 0U;
     if (!otaActive_ || otaOwner_ != 0xffff || session != otaSession_ ||
+        otaResumeKey_ == 0 || resumeKey != otaResumeKey_ ||
         otaResumeExpiresAt_ == 0 ||
         deadlinePassed(millis(), otaResumeExpiresAt_)) {
       result = Result::failure("invalid_session",
@@ -1698,15 +2020,20 @@ Result Server::beginOta(JsonObjectConst request, uint16_t connectionHandle) {
   otaExpectedSha256_ = sha256;
   otaVerified_ = verified;
   clearOtaDocuments();
+  otaResumeKey_ = esp_random();
+  if (otaResumeKey_ == 0)
+    otaResumeKey_ = 1;
   const String result =
       "{\"session\":" + String(otaSession_) +
       ",\"offset\":0,\"chunkMax\":480,\"size\":" + String(size) +
-      ",\"component\":\"" + component + "\"}";
+      ",\"component\":\"" + component + "\"";
   publishOtaStatus("{\"stage\":\"accepted\",\"ok\":true,\"result\":" + result +
-                   "}");
+                   "}}");
   Serial.printf("[RAD BLE] direct OTA session %u started (%u bytes)\n",
                 static_cast<unsigned>(otaSession_), static_cast<unsigned>(size));
-  return Result::success(result);
+  // Only the owner learns the resume key; ota.resume requires it.
+  return Result::success(result + ",\"resumeKey\":" + String(otaResumeKey_) +
+                         "}");
 }
 
 Result Server::finishOta(JsonObjectConst request, uint16_t connectionHandle) {
@@ -1793,6 +2120,7 @@ void Server::resetOta(bool restoreSafety) {
   otaHandle_ = 0;
   otaUsesIdf_ = false;
   otaResumeExpiresAt_ = 0;
+  otaResumeKey_ = 0;
   if (restoreSafety && config_.callbacks.otaSafetyHandler != nullptr)
     config_.callbacks.otaSafetyHandler(false, otaComponent_.c_str(),
                                        config_.context);
@@ -1800,9 +2128,7 @@ void Server::resetOta(bool restoreSafety) {
 }
 
 bool Server::operationIsReadOnly(const String &operation) const {
-  return operation.endsWith(".read") || operation == "sensor.readMany" ||
-         operation == "output.read" || operation == "wifi.status" ||
-         operation == "ota.capabilities";
+  return guard::operationIsReadOnly(operation.c_str());
 }
 
 bool Server::streamSurfaceFor(const String &path, Surface &surface) const {
@@ -2060,33 +2386,47 @@ void Server::expireOtaResume() {
     abortOta("resume_timeout", "The OTA resume window expired");
 }
 
+// Runs on the NimBLE host task. The event is published by the server task.
 void Server::onConnect(uint16_t connectionHandle) {
-  JsonDocument event;
-  event["event"] = "ble.connected";
-  event["connection"] = connectionHandle;
-  String payload;
-  serializeJson(event, payload);
-  publishEvent(payload);
+  if (!postControl(connectionHandle, CONTROL_CONNECT) && running_)
+    Serial.println("[RAD BLE] connect event dropped: control queue full");
 }
 
+// Runs on the NimBLE host task. Queued requests from this connection are
+// discarded at once (their session closes here) and the lease holder's
+// outputs stop at once; the lease, OTA and stream state is then changed on
+// the server task, which may be inside a handler for this connection now.
 void Server::onDisconnect(uint16_t connectionHandle) {
   const auto critical = ble_npl_hw_enter_critical();
   responseSessions_.close(connectionHandle);
   ble_npl_hw_exit_critical(critical);
   onStateSubscribe(connectionHandle, 0);
-  // The server task frees the staged documents (taskLoop).
+  // The server task frees the staged documents (runTimers).
   if (otaDocumentsOwner_ == connectionHandle)
     otaDocumentsOwner_ = 0xffff;
+  if (leaseOwner_ == connectionHandle)
+    releaseLeaseOutputs();
+  if (postControl(connectionHandle, CONTROL_DISCONNECT))
+    return;
+  // No server task to hand over to (not started, stopped, or the control
+  // queue is full): apply it here, as earlier versions always did.
+  handleDisconnect(connectionHandle);
+}
+
+void Server::handleDisconnect(uint16_t connectionHandle) {
   if (otaActive_ && otaOwner_ == connectionHandle) {
     otaOwner_ = 0xffff;
     otaLeaseToken_ = 0;
     otaResumeExpiresAt_ = millis() + 60000U;
+    // The resume key went only to the owner; the session number is not
+    // published here.
     publishOtaStatus("{\"stage\":\"paused\",\"ok\":true,"
-                     "\"result\":{\"session\":" +
-                     String(otaSession_) + ",\"offset\":" +
+                     "\"result\":{\"offset\":" +
                      String(otaReceivedSize_) + ",\"resumeTtlMs\":60000}}");
   }
   if (leaseOwner_ == connectionHandle) {
+    // Again on this task: a handler that was running for this connection
+    // when it dropped may have set outputs after the host task stopped them.
     streamActive_ = false;
     streamRateHz_ = 0;
     releaseLeaseOutputs();
@@ -2094,6 +2434,17 @@ void Server::onDisconnect(uint16_t connectionHandle) {
     leaseToken_ = 0;
     leaseExpiresAt_ = 0;
   }
+  // The next client must not read this client's last reply.
+  if (responseValueConnection_ == connectionHandle)
+    resetResponseValue();
+}
+
+void Server::resetResponseValue() {
+  static constexpr char ready[] =
+      R"({"v":1,"id":0,"stage":"completed","ok":true,"result":{"ready":true}})";
+  responseValueConnection_ = BLE_HS_CONN_HANDLE_NONE;
+  if (responseCharacteristic_ != nullptr)
+    responseCharacteristic_->setValue(ready);
 }
 
 void Server::onStateSubscribe(uint16_t connectionHandle, uint16_t subValue) {
@@ -2134,7 +2485,8 @@ void Server::publishEvent(const String &eventJson) {
     return;
   eventCharacteristic_->setValue(eventJson.c_str());
   eventCharacteristic_->notify();
-  Serial.printf("[RAD BLE] event %s\n", eventJson.c_str());
+  if (VERBOSE_LOG)
+    Serial.printf("[RAD BLE] event %s\n", eventJson.c_str());
 }
 
 void Server::publishStream(const uint8_t *data, size_t length) {
@@ -2150,7 +2502,11 @@ void Server::publishOtaStatus(const String &statusJson) {
     return;
   otaStatusCharacteristic_->setValue(statusJson.c_str());
   otaStatusCharacteristic_->notify();
-  Serial.printf("[RAD BLE] ota %s\n", statusJson.c_str());
+  // Status text is built by this library (no client text, no resume key).
+  // Per-frame progress is left out: one line per 480-byte frame keeps the
+  // UART busy on the task that serves stop and lease commands.
+  if (VERBOSE_LOG || !statusJson.startsWith(R"({"stage":"progress")"))
+    Serial.printf("[RAD BLE] ota %s\n", statusJson.c_str());
 }
 
 void Server::refreshSnapshots() {
@@ -2291,13 +2647,13 @@ String Server::stateSnapshotJson(const String &deviceSnapshot) {
   output["sequence"] = stateSequence_;
   output["uptimeMs"] = millis();
   output["activeOperation"] = activeOperation_;
+  // Whether a lease is held, not by which connection: state goes to every
+  // subscriber.
   JsonObject lease = output["lease"].to<JsonObject>();
   lease["active"] =
       leaseOwner_ != 0xffff && !deadlinePassed(millis(), leaseExpiresAt_);
-  if (lease["active"].as<bool>()) {
-    lease["owner"] = leaseOwner_;
+  if (lease["active"].as<bool>())
     lease["expiresInMs"] = leaseExpiresAt_ - millis();
-  }
   String value;
   serializeJson(output, value);
   return value;
@@ -2422,7 +2778,8 @@ void Server::sendStage(uint16_t handle, uint32_t id, const char *stage, bool ok,
                        response::Text after) {
   const char *wireError = response::encode(
       responseFrame_, {id, stage, ok, code, message, result, before, after});
-  sendSerialized(handle, responseFrame_.bytes);
+  // "accepted" is informational; under back-pressure it gives way first.
+  sendSerialized(handle, responseFrame_.bytes, strcmp(stage, "accepted") == 0);
   if (strcmp(stage, "completed") == 0 || strcmp(stage, "failed") == 0) {
     // No other request is dispatched by this task during indication retries.
     // Give the transport its first chance at memory before retaining a copy.
@@ -2437,28 +2794,53 @@ void Server::sendStage(uint16_t handle, uint32_t id, const char *stage, bool ok,
   }
 }
 
-void Server::sendSerialized(uint16_t connectionHandle, response::Text payload) {
+#ifdef RADBLE_VERBOSE_LOG
+// Full responses only in verbose builds, with lease tokens and resume keys
+// masked: serial logs end up in pull requests and support cases.
+__attribute__((noinline)) static void logResponse(response::Text payload) {
+  char redacted[MAX_MESSAGE_BYTES + 1];
+  guard::redactSecrets(payload.data, payload.size, redacted, sizeof(redacted));
+  Serial.printf("[RAD BLE] response %s\n", redacted);
+}
+#endif
+
+void Server::sendSerialized(uint16_t connectionHandle, response::Text payload,
+                            bool optional) {
   if (!responseCharacteristic_ || responseSession(connectionHandle) != currentResponseSession_)
     return;
   const auto *bytes = reinterpret_cast<const uint8_t *>(payload.data);
   responseCharacteristic_->setValue(bytes, payload.size);
+  responseValueConnection_ = connectionHandle;
   // NimBLE permits only one outstanding indication per connection. A
   // mutation can emit accepted and completed back-to-back, and independent
   // clients may pipeline requests, so wait briefly for the preceding
   // acknowledgement instead of silently dropping the correlated result.
+  // The wait is bounded (guard::indicationAttempts): a connection that let a
+  // response time out gets one attempt until it confirms again, so a client
+  // that stops confirming cannot hold this task for long.
+  const uint32_t session = currentResponseSession_;
+  const uint16_t attempts =
+      guard::indicationAttempts(optional, stalledSessions_.contains(session));
   bool delivered = false;
-  for (uint16_t attempt = 0; attempt < 200; ++attempt) {
-    if (responseSession(connectionHandle) != currentResponseSession_) return;
+  for (uint16_t attempt = 0; attempt < attempts; ++attempt) {
+    if (responseSession(connectionHandle) != session) return;
     if (responseCharacteristic_->indicate(bytes, payload.size, connectionHandle)) {
       delivered = true;
       break;
     }
-    vTaskDelay(pdMS_TO_TICKS(5));
+    if (attempt + 1 < attempts)
+      vTaskDelay(pdMS_TO_TICKS(guard::INDICATION_RETRY_MS));
   }
-  if (!delivered)
-    Serial.printf("[RAD BLE] response delivery timed out for connection %u\n",
-                  connectionHandle);
-  Serial.printf("[RAD BLE] response %s\n", payload.data);
+  if (delivered) {
+    stalledSessions_.clear(session);
+  } else {
+    stalledSessions_.mark(session);
+    Serial.printf("[RAD BLE] response delivery %s for connection %u\n",
+                  optional ? "skipped" : "timed out", connectionHandle);
+  }
+#ifdef RADBLE_VERBOSE_LOG
+  logResponse(payload);
+#endif
 }
 
 } // namespace radble
