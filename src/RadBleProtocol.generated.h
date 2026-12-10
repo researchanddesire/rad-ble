@@ -7,12 +7,14 @@
 namespace radble {
 
 inline constexpr uint8_t PROTOCOL_VERSION = 1;
-inline constexpr char LIBRARY_VERSION[] = "1.2.2";
+inline constexpr char LIBRARY_VERSION[] = "2.0.0";
 inline constexpr size_t MAX_MESSAGE_BYTES = 509;
 inline constexpr size_t STREAM_HEADER_BYTES = 20;
 inline constexpr size_t DEVICE_NAME_MAX_BYTES = 24;
 inline constexpr size_t OTA_FRAME_HEADER_BYTES = 14;
 inline constexpr size_t OTA_CHUNK_MAX_BYTES = 480;
+inline constexpr size_t OTA_PROVENANCE_MAX_BYTES = 2048;
+inline constexpr size_t OTA_MANIFEST_MAX_BYTES = 4096;
 
 inline constexpr char OSSM_SERVICE_UUID[] = "522b443a-4f53-534d-0001-420badbabe69";
 inline constexpr char RADR_SERVICE_UUID[] = "522b443a-5241-4452-0001-420badbabe69";

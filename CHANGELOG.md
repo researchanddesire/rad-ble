@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0 - Unreleased
+
+- Breaking: direct OTA installs only signed releases. Before `ota.begin` the client sends the release's signed provenance with the new `ota.provenance` operation (and, for a filesystem image, the release manifest with `ota.manifest`). `ota.begin` checks the signature against the R+D release keys, the device type, the optional hardware variant and track, that the image is the release's own artifact, and that the release is not older than the running firmware, before the product's safety handler runs or a partition is erased. New error codes: `signature_required`, `signature_invalid`, `release_mismatch`, `downgrade_refused`. See "Direct OTA" in the README.
+- Add `Config::otaVerification` (trusted keys, device type, hardware variant, track, downgrades) and the optional `callbacks.otaVerifyHandler`. The defaults need no product code.
+- `ota.capabilities` reports `"verified"` from the build and the provenance and manifest size limits.
+- Development builds may define `RADBLE_ALLOW_UNSIGNED_OTA=1` to install images without provenance.
+
 ## 1.2.2 - 2026-11-26
 
 - Keep command acknowledgements correlated under memory pressure, including lease renewals and stop commands. Duplicate requests retain their place in the four-reply cache even if the original reply cannot be copied.

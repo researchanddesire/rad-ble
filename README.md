@@ -68,8 +68,61 @@ Inside a request callback, `server.currentRequestConnection()` returns the
 connection handle that sent the request, for example to track which central
 last commanded motion. Outside a request it is `BLE_HS_CONN_HANDLE_NONE`.
 
-Request envelope parsing lives in `src/RadBleRequest.h` and has host tests in
-`tests/native`. Run them with `ARDUINOJSON_INCLUDE=<dir with ArduinoJson.h>
+## Direct OTA
+
+`CHANNEL_APPLICATION_OTA` (and `CHANNEL_FILESYSTEM_OTA`) let a client write a
+firmware image over Bluetooth. The library installs only signed releases: the
+same signed provenance (`rad-fw-prov+jws`, ES256) that every firmware
+release workflow publishes beside its artifacts.
+
+A client sends, after `control.acquire` and before `ota.begin`:
+
+1. `ota.provenance` with the release's compact JWS (the `provenance` value
+   of `provenance.json`, or the firmware API's `provenance`), in chunks:
+   `{"op":"ota.provenance","lease":L,"args":{"offset":0,"total":928,"data":"eyJ..."}}`.
+   Chunks arrive in order; `offset` 0 starts again. Keep each request within
+   `maxMessageBytes` (509); about 380 characters of data per chunk fits.
+2. For a `filesystem` image only, `ota.manifest` with the release's
+   `manifest.json`, byte for byte (final newline included), in the same way.
+3. `ota.begin` with the image's `size` and `sha256` as before.
+
+`ota.begin` refuses before it stops the product or erases a partition unless:
+
+- a trusted key signed the provenance (`signature_required`,
+  `signature_invalid`);
+- the release is for this device type and, if the product names them,
+  hardware variant and track, and the image is that release's application or an installable
+  manifest artifact of the component (`release_mismatch`);
+- the release is not older than `identity.firmwareVersion`
+  (`downgrade_refused`).
+
+`ota.finish` still checks the image's SHA-256, which `ota.begin` bound to the
+signed release. The staged documents belong to the sending connection and
+are dropped on disconnect, `ota.abort` and a successful `ota.begin`.
+`ota.capabilities` reports `"verified":true` and the document limits
+(`provenanceMaxBytes`, `manifestMaxBytes`).
+
+Products need no code for this. `Config::otaVerification` defaults to the
+R+D production and staging keys (`RAD_FIRMWARE_SIGNING_KEYS`, the keys of
+`FirmwareProvenance.h`) and to `identity.deviceType` in lower case. Name the
+hardware variant so another variant's release is refused, and the build's
+own release track so a production build cannot be moved to staging:
+
+```cpp
+.otaVerification = {.hardwareVariant = "v2", .track = "main"},
+```
+
+`examples/DirectOtaServer` shows a complete configuration.
+`allowDowngrade` installs older signed releases. The optional
+`callbacks.otaVerifyHandler` sees each verified release (including the
+provenance token, for example to keep it as pending provenance) and can
+refuse it. A development build profile may define
+`RADBLE_ALLOW_UNSIGNED_OTA=1` to install an image sent without provenance;
+never set it in a staging or production profile.
+
+Request envelope parsing lives in `src/RadBleRequest.h` and release
+verification in `src/RadBleOtaProvenance.h`; both have host tests in
+`tests/native` (the provenance suite links OpenSSL). Run them with `ARDUINOJSON_INCLUDE=<dir with ArduinoJson.h>
 python3 -m unittest discover -s tests`; CI downloads the header.
 
 ## Protocol contract

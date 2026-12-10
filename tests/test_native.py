@@ -2,7 +2,8 @@
 
 They need ArduinoJson. Set ARDUINOJSON_INCLUDE to a directory containing
 ArduinoJson.h (CI downloads the single-header release). Without it, the tests
-are skipped locally; CI sets it, so they always run there.
+are skipped locally; CI sets it, so they always run there. The OTA provenance
+suite also links OpenSSL (libssl-dev) to make and check signatures.
 """
 import os
 import pathlib
@@ -13,6 +14,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "tests" / "native"
+# Extra libraries per suite.
+LINK_FLAGS = {"test_ota_provenance": ["-lcrypto"]}
 
 
 class NativeTests(unittest.TestCase):
@@ -31,7 +34,7 @@ class NativeTests(unittest.TestCase):
                      "-fsanitize=address,undefined", "-g",
                      "-I", str(ROOT / "src"), "-I", include,
                      str(source), str(ROOT / "src" / "RadBleResponse.cpp"),
-                     "-o", str(binary)],
+                     "-o", str(binary), *LINK_FLAGS.get(source.stem, [])],
                     capture_output=True, text=True)
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
                 ran = subprocess.run([str(binary)], capture_output=True, text=True)
