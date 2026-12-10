@@ -37,12 +37,26 @@ radble::Result prepareOta(bool starting, const char *component, void *) {
   return radble::Result::success();
 }
 
+// Required: the server releases the lease, pauses an OTA session and frees
+// the staged release documents on disconnect.
+class ServerCallbacks final : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &connection) override {
+    server.onConnect(connection.getConnHandle());
+  }
+  void onDisconnect(NimBLEServer *nimbleServer, NimBLEConnInfo &connection,
+                    int) override {
+    server.onDisconnect(connection.getConnHandle());
+    nimbleServer->startAdvertising();
+  }
+} serverCallbacks;
+
 } // namespace
 
 void setup() {
   Serial.begin(115200);
   NimBLEDevice::init("RAD BLE OTA Example");
   auto *nimbleServer = NimBLEDevice::createServer();
+  nimbleServer->setCallbacks(&serverCallbacks, false);
   const radble::Config config = {
       .identity =
           {

@@ -4,12 +4,15 @@ RadBLE is the shared ESP32 implementation and machine-readable contract for the 
 
 ## PlatformIO
 
-Pin an immutable release in `lib_deps`:
+Pin a full commit hash in `lib_deps`, and note which release it is:
 
 ```ini
 lib_deps =
-    https://github.com/researchanddesire/rad-ble.git#v1.0.0
+    ; RadBLE 1.2.2
+    https://github.com/researchanddesire/rad-ble.git#2d15eb4dd02adcab59d24cac3ea4543b14498bfb
 ```
+
+A tag can be moved after you pin it; a commit hash cannot.
 
 The library requires Arduino on ESP32, NimBLE-Arduino 2.4.0, and ArduinoJson 7.4 or newer.
 
@@ -45,6 +48,34 @@ const radble::Config config = {
 
 Invalid combinations are rejected during `Server::begin` with a specific `[RAD BLE] invalid config:` serial message. A channel that represents a capability must have the matching capability bit; filesystem OTA requires application OTA.
 
+`Server::begin` runs once per boot and refuses a second call. `Server::end`
+stops the server task (waiting up to 5 s for a running handler) and frees its
+queues; call it before `NimBLEDevice::deinit`, then restart to bring Bluetooth
+back.
+
+Forward the NimBLE server callbacks to the RAD BLE server. This is required:
+on disconnect the server stops the lease holder's outputs, pauses a direct
+OTA session and discards that connection's queued requests.
+
+```cpp
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &connection) override {
+    radBleServer.onConnect(connection.getConnHandle());
+  }
+  void onDisconnect(NimBLEServer *server, NimBLEConnInfo &connection,
+                    int) override {
+    radBleServer.onDisconnect(connection.getConnHandle());
+    server->startAdvertising();
+  }
+};
+```
+
+`leaseReleaseHandler` must be safe to call more than once and from two tasks.
+When the lease holder disconnects it runs on the NimBLE host task straight
+away, so outputs stop even if the server task is busy, and again on the server
+task once the disconnect has been processed. Lease expiry and
+`control.release` call it on the server task.
+
 Products sharing State with a legacy read contract may set the optional
 `callbacks.readSnapshotHandler`. It is called only for `Surface::State`; its
 full JSON receives the usual state metadata and is stored for GATT reads.
@@ -64,6 +95,28 @@ Wi-Fi work inline should either hand that work to its own task or raise the
 stack. The task logs `[RAD BLE] warning: server task stack headroom N of M
 bytes` once per new low below 1536 bytes, so near-overflows show up in logs.
 
+Each of the two request queues holds `Config::queueDepth` messages (default
+16, about 520 bytes each). With one client connected they are first come,
+first served. With several, a client that does not hold the control lease may
+fill at most half of each queue, the lease holder keeps the last free slot,
+and the lease holder's queued requests are handled before other clients'.
+Lease expiry is checked after every request, and a client that stops
+confirming indications gets one delivery attempt per response until it
+confirms again, so neither can hold the server task for long.
+
+Serial logging is terse by default: one `request` line (operation and path,
+printable ASCII, cut at 48 characters) and one `terminal` line per request,
+OTA status changes, and warnings. Build with `-D RADBLE_VERBOSE_LOG` to also
+print every response (lease tokens and resume keys masked), event and OTA
+progress frame.
+
+Device names are 1 to 24 letters, digits, spaces, dots, dashes and
+underscores, also when loaded from NVS. A name can change at most once every
+10 seconds; a rename replaces the name in the advertising data (shortened if
+the advertisement has no room for all of it) instead of adding a second one.
+A product that keeps its name in the scan response rebuilds its advertising
+itself.
+
 Inside a request callback, `server.currentRequestConnection()` returns the
 connection handle that sent the request, for example to track which central
 last commanded motion. Outside a request it is `BLE_HS_CONN_HANDLE_NONE`.
@@ -73,7 +126,9 @@ last commanded motion. Outside a request it is `BLE_HS_CONN_HANDLE_NONE`.
 `CHANNEL_APPLICATION_OTA` (and `CHANNEL_FILESYSTEM_OTA`) let a client write a
 firmware image over Bluetooth. The library installs only signed releases: the
 same signed provenance (`rad-fw-prov+jws`, ES256) that every firmware
-release workflow publishes beside its artifacts.
+release workflow publishes beside its artifacts. A product that sets its own
+`callbacks.otaDataHandler` replaces this receiver and gets OTA data frames only
+from the connection holding the control lease; it must do its own checks.
 
 A client sends, after `control.acquire` and before `ota.begin`:
 
@@ -152,4 +207,4 @@ python3 scripts/generate_protocol.py --typescript /path/to/ble.generated.ts
 
 ## Compatibility
 
-Releases follow semantic versioning. Protocol-compatible additions use a minor release; breaking C++ or wire changes use a major release. Firmware consumers should always pin a tag.
+Releases follow semantic versioning. Protocol-compatible additions use a minor release; breaking C++ or wire changes use a major release. Firmware consumers pin the full commit hash of a release, not the tag name.

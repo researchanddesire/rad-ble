@@ -7,6 +7,24 @@
 - `ota.capabilities` reports `"verified"` from the build and the provenance and manifest size limits.
 - Development builds may define `RADBLE_ALLOW_UNSIGNED_OTA=1` to install images without provenance.
 
+Hardening (no wire format changes for existing clients except where noted):
+
+- **Queue fairness.** Lease expiry, OTA resume expiry, snapshots and streams are serviced after every request, not only once both queues are empty. With more than one client connected, a client that does not hold the lease may fill at most half of each request queue, the last free slot is kept for the lease holder, and the lease holder's queued requests are handled first. With one client nothing changes.
+- **Bounded indication waits.** An `accepted` stage waits at most about 250 ms for the previous indication to be confirmed (it is dropped first when a client falls behind) and a terminal stage about 1 s. A connection that lets a response time out gets a single attempt per response until it confirms again, so a client that stops confirming holds the server task for about a second instead of up to a minute.
+- **`Config::queueDepth`** sizes both request queues (default 16), replacing source patches that changed the queue length.
+- **Disconnects are applied on the server task.** `onDisconnect` still stops the lease holder's outputs at once on the NimBLE host task, then hands the lease, OTA and stream changes to the server task, which also calls `leaseReleaseHandler` again after any handler that was running for that connection. `leaseReleaseHandler` must tolerate being called twice and from both tasks (it already was called from both).
+- **Readable values stay the device's own.** A write to the device name or OTA control characteristic no longer leaves the written bytes as the value the next client reads. The response characteristic is reset when the connection whose reply it holds disconnects.
+- **OTA resume needs the resume key.** `ota.begin` returns `resumeKey`, and `ota.resume` must send it as `args.resumeKey` with the session. The paused status no longer includes the session number.
+- **No connection handles in broadcasts.** `ble.connected` events and the state snapshot's `lease` object no longer carry connection handles (`lease.owner` is gone; `lease.active` and `lease.expiresInMs` remain).
+- **Serial logs.** `op` and `path` are logged as printable ASCII, cut at 48 characters. Responses, events and OTA progress frames are printed only with `-D RADBLE_VERBOSE_LOG`, with lease tokens and resume keys masked. The `receipt`, `request` and `terminal` lines and OTA status changes are unchanged.
+- **Custom OTA data handler.** A product `otaDataHandler` receives OTA data frames only from the connection holding an unexpired lease; others get `lease_required`. No product sets one today.
+- **Lease gating by allowlist.** Only `setting.read`, `sensor.read`, `state.read`, `catalog.read`, `output.read`, `sensor.readMany`, `wifi.status` and `ota.capabilities` run without a lease. Other operations that end in `.read`, including ones a product adds later, now need the lease.
+- **Device names.** A name loaded from NVS gets the same checks as one written over Bluetooth. Accepted renames are limited to one every 10 seconds (`busy` otherwise) and replace the name in the advertising data instead of appending a second name field.
+- **Lifecycle.** `begin()` refuses a second call. `end()` waits up to 5 s for the server task to stop and then frees the request queues (about 17 KB with the default depth).
+- **Value buffers.** Values the server task rewrites (protocol info, device name, identity, event, state, essential state, stream, OTA control and status) are sized to the full 509 bytes in `begin()`, so NimBLE never reallocates them while a read is served. This uses up to about 3 KB more heap.
+- `scripts/generate_protocol.py` rejects manifest values that could break out of a C++ literal.
+- The examples forward connects and disconnects, and the README says this is required, recommends pinning a full commit hash rather than a tag, and documents the above.
+
 ## 1.2.2 - 2026-11-26
 
 - Keep command acknowledgements correlated under memory pressure, including lease renewals and stop commands. Duplicate requests retain their place in the four-reply cache even if the original reply cannot be copied.

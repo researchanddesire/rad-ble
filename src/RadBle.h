@@ -6,6 +6,7 @@
 #include <esp_ota_ops.h>
 
 #include "RadBleOtaProvenance.h"
+#include "RadBleGuards.h"
 #include "RadBleProtocol.generated.h"
 #include "RadBleResponse.h"
 
@@ -109,6 +110,8 @@ struct Result {
 
 using CommandHandler = Result (*)(JsonObjectConst request, void *context);
 using SnapshotHandler = String (*)(Surface surface, void *context);
+// Replaces the built-in direct OTA receiver. Called only for frames written by
+// the connection that holds an unexpired control lease.
 using OtaDataHandler = Result (*)(const uint8_t *data, size_t length,
                                   void *context);
 using OtaSafetyHandler = Result (*)(bool starting, const char *component,
@@ -116,6 +119,9 @@ using OtaSafetyHandler = Result (*)(bool starting, const char *component,
 using LeaseReleaseHandler = void (*)(void *context);
 using StreamSafetyHandler = Result (*)(const char *path, uint16_t rateHz,
                                        void *context);
+// leaseReleaseHandler must be safe to call more than once and from two tasks:
+// it runs on the NimBLE host task as soon as the lease holder disconnects, and
+// again on the server task once that disconnect has been processed.
 
 // A signed release that direct OTA is about to install. Pointers are valid
 // only during the OtaVerifyHandler call.
@@ -191,6 +197,9 @@ struct OtaVerification {
 inline constexpr uint32_t DEFAULT_TASK_STACK_BYTES = 12288;
 // The server task logs a warning when its remaining stack drops below this.
 inline constexpr uint32_t LOW_STACK_WARNING_BYTES = 1536;
+// Entries in each of the two request queues when Config::queueDepth is 0.
+// Each entry holds one MAX_MESSAGE_BYTES message (about 520 bytes).
+inline constexpr uint8_t DEFAULT_QUEUE_DEPTH = 16;
 
 struct Config {
   Identity identity;
@@ -202,13 +211,16 @@ struct Config {
   void *context;
   uint32_t taskStackBytes = 0;  // 0 = DEFAULT_TASK_STACK_BYTES
   OtaVerification otaVerification{};
+  uint8_t queueDepth = 0;       // 0 = DEFAULT_QUEUE_DEPTH, otherwise 2..64
 };
 
 class Server {
 public:
   Server();
 
+  // Runs once per boot; a second call is refused. Restart to reinitialise.
   bool begin(NimBLEServer *server, const Config &config);
+  // Stops the server task and frees its queues. Call before NimBLE deinit.
   void end();
   void onConnect(uint16_t connectionHandle);
   void onDisconnect(uint16_t connectionHandle);
@@ -228,11 +240,20 @@ public:
   // the typed handlers configured in begin().
   bool enqueue(uint8_t kind, uint16_t connectionHandle, const uint8_t *data,
                size_t length);
+  void restoreReadableValue(uint8_t kind, NimBLECharacteristic *characteristic);
 
 private:
   struct QueueMessage;
+  struct ControlMessage;
   static void taskEntry(void *parameter);
   void taskLoop();
+  bool processControl();
+  void handleDisconnect(uint16_t connectionHandle);
+  bool postControl(uint16_t connectionHandle, uint8_t kind);
+  bool deferForLeaseHolder(const QueueMessage &message, size_t &budget);
+  void releaseShare(uint16_t connectionHandle, guard::Route route);
+  void runTimers();
+  void freeQueues();
   void checkStackHeadroom();
   void dispatch(const QueueMessage &message);
   void dispatchRequest(const QueueMessage &message);
@@ -245,6 +266,8 @@ private:
   void dispatchOtaData(const QueueMessage &message);
   Result handleDeviceName(JsonObjectConst request);
   void refreshDeviceNameCharacteristics(bool notify);
+  void updateAdvertisedName();
+  void resetResponseValue();
   String deviceNameJson() const;
   String deviceIdentityJson() const;
   Result beginOta(JsonObjectConst request, uint16_t connectionHandle);
@@ -277,7 +300,8 @@ private:
                  bool ok, response::Text code, response::Text message,
                  response::Text result, response::Text before,
                  response::Text after);
-  void sendSerialized(uint16_t handle, response::Text payload);
+  void sendSerialized(uint16_t handle, response::Text payload,
+                      bool optional = false);
   bool hasValidLease(uint16_t connectionHandle, uint32_t token) const;
   bool operationIsReadOnly(const String &operation) const;
   NimBLECharacteristic *createSurfaceCharacteristic(NimBLEService *service,
@@ -295,11 +319,24 @@ private:
   NimBLECharacteristic *eventCharacteristic_ = nullptr;
   NimBLECharacteristic *streamCharacteristic_ = nullptr;
   NimBLECharacteristic *otaStatusCharacteristic_ = nullptr;
+  NimBLECharacteristic *otaControlCharacteristic_ = nullptr;
   NimBLECharacteristic *batteryCharacteristic_ = nullptr;
   NimBLECharacteristic *surfaces_[static_cast<size_t>(Surface::Count)]{};
   std::array<uint16_t, MYNEWT_VAL(BLE_MAX_CONNECTIONS)> stateSubscribers_;
   void *queue_ = nullptr;
   void *overflowQueue_ = nullptr;
+  void *controlQueue_ = nullptr;
+  uint8_t queueDepth_ = DEFAULT_QUEUE_DEPTH;
+  bool begun_ = false;
+  // Host-task writers in flight; end() waits for them before freeing queues.
+  // Guarded, like queueShares_, by the NimBLE critical section.
+  bool accepting_ = false;
+  uint8_t enqueueInFlight_ = 0;
+  guard::QueueShares<2 * MYNEWT_VAL(BLE_MAX_CONNECTIONS) + 2> queueShares_;
+  guard::StalledSessions<MYNEWT_VAL(BLE_MAX_CONNECTIONS) + 1> stalledSessions_;
+  // Connection whose response is the readable value of the response
+  // characteristic. It is reset when that connection goes away.
+  uint16_t responseValueConnection_ = BLE_HS_CONN_HANDLE_NONE;
   void *volatile taskHandle_ = nullptr;
   uint16_t requestConnection_ = BLE_HS_CONN_HANDLE_NONE;
   uint32_t taskStackBytes_ = DEFAULT_TASK_STACK_BYTES;
@@ -318,6 +355,13 @@ private:
   uint32_t stateSequence_ = 0;
   String lastDeviceStateSnapshot_;
   String deviceName_;
+  // Canonical device-name value, restored after any write to that
+  // characteristic. Written by the server task, read by the host task.
+  static constexpr size_t DEVICE_NAME_VALUE_BYTES = 160;
+  char deviceNameValue_[DEVICE_NAME_VALUE_BYTES]{};
+  uint16_t deviceNameValueLength_ = 0;
+  guard::RenameLimiter renameLimiter_;
+  String otaControlValue_;
   String activeOperation_;
   bool streamActive_ = false;
   Surface streamSurface_ = Surface::State;
@@ -348,6 +392,7 @@ private:
   size_t otaManifestTotal_ = 0;
   volatile uint16_t otaDocumentsOwner_ = 0xffff;
   bool otaVerified_ = false;
+  uint32_t otaResumeKey_ = 0;
 };
 
 } // namespace radble

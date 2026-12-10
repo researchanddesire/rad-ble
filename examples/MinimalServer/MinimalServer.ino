@@ -17,12 +17,27 @@ String snapshot(radble::Surface surface, void *) {
   return R"({"state":"ready"})";
 }
 
+// Required: the server releases the lease, pauses an OTA session and closes
+// the connection's response session on disconnect. Without these callbacks
+// a client that drops keeps its lease until it expires.
+class ServerCallbacks final : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *, NimBLEConnInfo &connection) override {
+    server.onConnect(connection.getConnHandle());
+  }
+  void onDisconnect(NimBLEServer *nimbleServer, NimBLEConnInfo &connection,
+                    int) override {
+    server.onDisconnect(connection.getConnHandle());
+    nimbleServer->startAdvertising();
+  }
+} serverCallbacks;
+
 } // namespace
 
 void setup() {
   Serial.begin(115200);
   NimBLEDevice::init("RAD BLE Example");
   auto *nimbleServer = NimBLEDevice::createServer();
+  nimbleServer->setCallbacks(&serverCallbacks, false);
   const radble::Config config = {
       .identity =
           {
@@ -45,6 +60,8 @@ void setup() {
               .otaSafetyHandler = nullptr,
               .leaseReleaseHandler = nullptr,
               .streamSafetyHandler = nullptr,
+              .readSnapshotHandler = nullptr,
+              .otaVerifyHandler = nullptr,
           },
       .context = nullptr,
   };
