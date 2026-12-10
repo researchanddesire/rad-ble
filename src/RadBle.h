@@ -286,8 +286,10 @@ public:
   bool openPairingWindow(uint32_t durationMs = 0);
   void closePairingWindow();
   bool pairingWindowOpen() const;
-  // Removes every bond. Clients must also forget the device in their own
-  // Bluetooth settings before they can pair again.
+  // Removes every bond, pausing advertising while it does (NimBLE refuses
+  // while advertising or scanning; a central stops its own scan first).
+  // Clients must also forget the device in their own Bluetooth settings
+  // before they can pair again.
   bool forgetAllPairings();
   int pairingCount() const;
   // The link is encrypted with a key from passkey pairing.
@@ -382,6 +384,7 @@ private:
                           const String &operation, JsonDocument &document,
                           const String &before);
   void applyPairingSecurity();
+  bool removeBonds(const NimBLEAddress *peer);
   void servicePairing();
   bool operationIsReadOnly(const String &operation) const;
   NimBLECharacteristic *createSurfaceCharacteristic(NimBLEService *service,

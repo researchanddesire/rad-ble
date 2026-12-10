@@ -3055,8 +3055,29 @@ void Server::closePairingWindow() {
 
 bool Server::pairingWindowOpen() const { return pairingWindow_.isOpen(); }
 
+// Removes one peer's bond, or every bond when peer is null, with advertising
+// paused (pairing::removeBonds) and started again if it was on. A product
+// that scans as a central stops its scan first: the library does not own it.
+bool Server::removeBonds(const NimBLEAddress *peer) {
+  NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+  const bool resume = advertising != nullptr && advertising->isAdvertising();
+  const bool removed = pairing::removeBonds(
+      [advertising] {
+        if (advertising != nullptr && advertising->isAdvertising())
+          advertising->stop();
+      },
+      [peer] {
+        return peer == nullptr ? NimBLEDevice::deleteAllBonds()
+                               : NimBLEDevice::deleteBond(*peer);
+      },
+      [] { delay(20); });
+  if (resume && !advertising->isAdvertising())
+    advertising->start();
+  return removed;
+}
+
 bool Server::forgetAllPairings() {
-  const bool removed = NimBLEDevice::deleteAllBonds();
+  const bool removed = removeBonds(nullptr);
   Serial.printf("[RAD BLE] pairings forgotten ok=%u remaining=%d\n",
                 removed ? 1U : 0U, pairingCount());
   return removed;
@@ -3115,8 +3136,13 @@ void Server::onAuthenticationComplete(NimBLEConnInfo &connection) {
                 connection.getConnHandle(), link.encrypted ? 1U : 0U,
                 link.authenticated ? 1U : 0U, link.bonded ? 1U : 0U,
                 static_cast<unsigned>(link.keySize));
-  if (decision.deleteBond)
-    NimBLEDevice::deleteBond(connection.getIdAddress());
+  if (decision.deleteBond) {
+    const NimBLEAddress peer = connection.getIdAddress();
+    if (!removeBonds(&peer))
+      Serial.printf("[RAD BLE] could not remove the unauthenticated bond "
+                    "conn=%u\n",
+                    connection.getConnHandle());
+  }
   if (decision.drop && server_ != nullptr)
     server_->disconnect(connection.getConnHandle());
   if (decision.reportFailed) {

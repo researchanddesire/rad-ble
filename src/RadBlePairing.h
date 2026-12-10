@@ -83,6 +83,24 @@ struct AuthenticationDecision {
   bool reportFailed;   // a pairing the product showed a code for failed
 };
 
+// NimBLE will not remove a bond whose peer sent an identity resolving key
+// (phones and computers do) while the device advertises or scans: it answers
+// BLE_HS_EBUSY. pause() stops advertising before every try; a disconnect can
+// start it again between tries, hence more than one.
+inline constexpr uint8_t BOND_REMOVAL_ATTEMPTS = 3;
+
+template <typename Pause, typename Remove, typename Wait>
+bool removeBonds(Pause pause, Remove remove, Wait wait) {
+  for (uint8_t attempt = 0; attempt < BOND_REMOVAL_ATTEMPTS; ++attempt) {
+    if (attempt != 0)
+      wait();
+    pause();
+    if (remove())
+      return true;
+  }
+  return false;
+}
+
 inline AuthenticationDecision decideAuthentication(Security security,
                                                    const LinkSecurity &link,
                                                    bool passkeyShown) {
@@ -98,8 +116,8 @@ inline AuthenticationDecision decideAuthentication(Security security,
   if (!isPaired(link)) {
     // Encrypted without authentication (Just Works) or with a short key: it
     // can never use a protected characteristic, so it must not keep a bond
-    // slot either.
-    decision.deleteBond = true;
+    // slot either (outside a window bonding is off and nothing was stored).
+    decision.deleteBond = link.bonded;
     decision.drop = true;
     decision.reportFailed = passkeyShown;
     return decision;

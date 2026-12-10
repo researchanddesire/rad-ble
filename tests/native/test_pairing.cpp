@@ -91,6 +91,46 @@ void testJustWorksIsDeletedAndDropped() {
   const auto shortKey = pairing::decideAuthentication(
       Security::Paired, {true, true, true, 10}, true);
   EXPECT(shortKey.deleteBond && shortKey.drop && shortKey.reportFailed);
+  // Outside a window bonding is off: nothing was stored, nothing to delete.
+  const auto unbonded = pairing::decideAuthentication(
+      Security::Paired, {true, false, false, 16}, false);
+  EXPECT(!unbonded.deleteBond && unbonded.drop);
+}
+
+void testBondRemovalPausesAdvertisingAndRetries() {
+  // NimBLE refuses while advertising; a disconnect restarts advertising
+  // after the first pause.
+  bool advertising = true;
+  int pauses = 0;
+  int tries = 0;
+  int waits = 0;
+  const bool removed = pairing::removeBonds(
+      [&] {
+        ++pauses;
+        advertising = false;
+      },
+      [&] {
+        ++tries;
+        if (tries == 1) {
+          advertising = true;  // restarted by a disconnect
+          return false;
+        }
+        return !advertising;
+      },
+      [&] { ++waits; });
+  EXPECT(removed && pauses == 2 && tries == 2 && waits == 1);
+
+  // Still refused after every attempt: gives up.
+  int attempts = 0;
+  int pauses2 = 0;
+  const bool never = pairing::removeBonds([&] { ++pauses2; },
+                                          [&] {
+                                            ++attempts;
+                                            return false;
+                                          },
+                                          [] {});
+  EXPECT(!never && attempts == pairing::BOND_REMOVAL_ATTEMPTS &&
+         pauses2 == pairing::BOND_REMOVAL_ATTEMPTS);
 }
 
 void testFailedPairingKeepsTheLink() {
@@ -210,6 +250,7 @@ int main() {
   testIsPaired();
   testOpenModeDecidesNothing();
   testJustWorksIsDeletedAndDropped();
+  testBondRemovalPausesAdvertisingAndRetries();
   testFailedPairingKeepsTheLink();
   testPasskeyPairingSucceeds();
   testRequestRefusal();

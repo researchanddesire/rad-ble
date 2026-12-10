@@ -241,6 +241,9 @@ config.pairing = {showPasskey, pairingFinished, windowChanged};
 - Offer "forget Bluetooth devices" with `server.forgetAllPairings()`, and tell
   the user to remove the device from their phone's or computer's Bluetooth
   settings as well: iOS, macOS and Windows cannot pair again until they do.
+  NimBLE will not remove a bond while the device advertises or scans, so the
+  server pauses advertising around the removal and restarts it; a product
+  that scans as a central stops its scan first.
 - NimBLE stores 3 bonds by default and replaces the oldest when full. Raise it
   with `-D CONFIG_BT_NIMBLE_MAX_BONDS=4` and keep `CONFIG_BT_NIMBLE_MAX_CCCDS`
   at least bonds times subscribable characteristics.
@@ -248,6 +251,19 @@ config.pairing = {showPasskey, pairingFinished, windowChanged};
   mark on the product.
 - Define `RADBLE_LOG_PASSKEY` only in test builds: it prints the code on
   serial so bench automation can pair.
+
+Pairing from a Windows bench script (WinRT custom pairing, for example over a
+Bleak connection):
+
+- Run it in the logged-in desktop session. From a service or an SSH session,
+  `PairAsync` returns `Failed` at once without reaching the device.
+- Ask for `DevicePairingKinds.ProvidePin` only, with protection level
+  `EncryptionAndAuthentication`, and answer the request with
+  `args.accept_with_pin(code)` (Python WinRT projection).
+- Open the window on the device first; outside it Windows can only get an
+  unauthenticated pairing, which the device refuses.
+- A failed connection attempt can leave Windows holding the link, and the
+  device then stops advertising until it drops.
 
 A product that also pairs as a central (the RADR with an OSSM) wraps the
 client's `secureConnection()` in `radble::CentralPairingScope scope(server);`:
