@@ -126,7 +126,9 @@ last commanded motion. Outside a request it is `BLE_HS_CONN_HANDLE_NONE`.
 `CHANNEL_APPLICATION_OTA` (and `CHANNEL_FILESYSTEM_OTA`) let a client write a
 firmware image over Bluetooth. The library installs only signed releases: the
 same signed provenance (`rad-fw-prov+jws`, ES256) that every firmware
-release workflow publishes beside its artifacts.
+release workflow publishes beside its artifacts. A product that sets its own
+`callbacks.otaDataHandler` replaces this receiver and gets OTA data frames only
+from the connection holding the control lease; it must do its own checks.
 
 A client sends, after `control.acquire` and before `ota.begin`:
 

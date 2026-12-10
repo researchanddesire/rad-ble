@@ -110,6 +110,8 @@ struct Result {
 
 using CommandHandler = Result (*)(JsonObjectConst request, void *context);
 using SnapshotHandler = String (*)(Surface surface, void *context);
+// Replaces the built-in direct OTA receiver. Called only for frames written by
+// the connection that holds an unexpired control lease.
 using OtaDataHandler = Result (*)(const uint8_t *data, size_t length,
                                   void *context);
 using OtaSafetyHandler = Result (*)(bool starting, const char *component,

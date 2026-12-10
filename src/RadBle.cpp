@@ -1726,8 +1726,14 @@ void Server::dispatchOtaData(const QueueMessage &message) {
   }
   Result result;
   if (config_.callbacks.otaDataHandler != nullptr) {
-    result = config_.callbacks.otaDataHandler(message.data, message.length,
-                                              config_.context);
+    // A product's own OTA transfer gets frames only from the lease holder.
+    if (message.connectionHandle != leaseOwner_ ||
+        deadlinePassed(millis(), leaseExpiresAt_))
+      result = Result::failure("lease_required",
+                               "Hold the control lease to send OTA data");
+    else
+      result = config_.callbacks.otaDataHandler(message.data, message.length,
+                                                config_.context);
   } else if (!otaActive_) {
     result = Result::failure("ota_not_started", "Begin an OTA session first");
   } else if (message.connectionHandle != otaOwner_ ||
