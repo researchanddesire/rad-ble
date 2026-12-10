@@ -7,8 +7,12 @@
 
 #include "RadBleOtaProvenance.h"
 #include "RadBleGuards.h"
+#include "RadBlePairing.h"
 #include "RadBleProtocol.generated.h"
 #include "RadBleResponse.h"
+
+// Defined when this library offers Security::Paired, for product build guards.
+#define RADBLE_HAS_PAIRING 1
 
 #include <array>
 #include <cstddef>
@@ -144,6 +148,44 @@ struct OtaRelease {
 // Return a failure to refuse the release.
 using OtaVerifyHandler = Result (*)(const OtaRelease &release, void *context);
 
+// An operation that needs the control lease, about to run.
+struct AccessRequest {
+  uint16_t connection;
+  const char *operation;
+  const char *path;     // empty when the request has none
+  uint32_t lease;
+  // The link is encrypted with a key from passkey pairing (always false in
+  // Security::Open, where nothing pairs).
+  bool paired;
+};
+// Return Result::success() to let the operation run, or a failure (its code
+// and message go back to the client).
+using AuthorizeHandler = Result (*)(const AccessRequest &request,
+                                    void *context);
+
+// Pairing callbacks run on the NimBLE host task: keep them short and hand
+// drawing to the product's own UI task.
+// A client started pairing inside the window: show this code, zero-padded to
+// six digits, until pairingFinished or windowChanged(false).
+using PasskeyHandler = void (*)(uint32_t passkey, void *context);
+// The pairing the code was shown for ended; paired is false when the code was
+// wrong, the client cancelled or the pairing could not be authenticated.
+using PairingResultHandler = void (*)(bool paired, void *context);
+// The pairing window opened or closed (time out, success or closePairingWindow).
+using PairingWindowHandler = void (*)(bool open, void *context);
+
+struct PairingCallbacks {
+  PasskeyHandler showPasskey;
+  PairingResultHandler pairingFinished;
+  PairingWindowHandler windowChanged;
+};
+
+// Characteristic properties for a product's own characteristics (legacy
+// services that share the device): in Security::Paired, reads and writes then
+// need a paired link. Pass openRead to leave reads open.
+uint16_t protectedProperties(uint16_t properties, Security security,
+                             bool openRead = false);
+
 struct Identity {
   const char *deviceType;
   const char *deviceName;
@@ -166,6 +208,9 @@ struct Callbacks {
   SnapshotHandler readSnapshotHandler;
   // Optional extra check on a verified direct OTA release.
   OtaVerifyHandler otaVerifyHandler;
+  // Optional: consulted before every operation that needs the control lease,
+  // the server's own Wi-Fi, device name, restart and OTA operations included.
+  AuthorizeHandler authorizeHandler;
 };
 
 // Which releases direct OTA installs. Every image must come with the signed
@@ -212,6 +257,10 @@ struct Config {
   uint32_t taskStackBytes = 0;  // 0 = DEFAULT_TASK_STACK_BYTES
   OtaVerification otaVerification{};
   uint8_t queueDepth = 0;       // 0 = DEFAULT_QUEUE_DEPTH, otherwise 2..64
+  // Security::Paired requires passkey pairing (see README "Pairing").
+  Security security = Security::Open;
+  PairingCallbacks pairing{};
+  uint32_t pairingWindowMs = 0;  // 0 = DEFAULT_PAIRING_WINDOW_MS
 };
 
 class Server {
@@ -230,6 +279,31 @@ public:
   // handler (and other request callbacks) on the server task; outside a
   // request it is BLE_HS_CONN_HANDLE_NONE.
   uint16_t currentRequestConnection() const { return requestConnection_; }
+
+  // Pairing (Security::Paired). Open the window only from a physical action
+  // on the product (a real button or encoder press), never from a Bluetooth
+  // request such as input.emit. Returns false in Security::Open.
+  bool openPairingWindow(uint32_t durationMs = 0);
+  void closePairingWindow();
+  bool pairingWindowOpen() const;
+  // Removes every bond. Clients must also forget the device in their own
+  // Bluetooth settings before they can pair again.
+  bool forgetAllPairings();
+  int pairingCount() const;
+  // The link is encrypted with a key from passkey pairing.
+  bool connectionPaired(uint16_t connectionHandle) const;
+  Security security() const { return config_.security; }
+
+  // Forward these from the product's NimBLEServerCallbacks, like onConnect.
+  uint32_t onPassKeyDisplay();
+  void onConfirmPassKey(NimBLEConnInfo &connection, uint32_t passkey);
+  void onAuthenticationComplete(NimBLEConnInfo &connection);
+
+  // NimBLE keeps one set of pairing parameters for both roles. A product that
+  // also pairs as a central (the RADR with an OSSM) wraps the client's
+  // secureConnection() in a CentralPairingScope.
+  void beginCentralPairing();
+  void endCentralPairing();
 
   void publishStateNotification(const String &payload);
   void publishEvent(const String &eventJson);
@@ -303,6 +377,12 @@ private:
   void sendSerialized(uint16_t handle, response::Text payload,
                       bool optional = false);
   bool hasValidLease(uint16_t connectionHandle, uint32_t token) const;
+  bool refuseUnpaired(uint16_t connection, uint32_t id);
+  bool refuseUnauthorized(uint16_t connection, uint32_t id,
+                          const String &operation, JsonDocument &document,
+                          const String &before);
+  void applyPairingSecurity();
+  void servicePairing();
   bool operationIsReadOnly(const String &operation) const;
   NimBLECharacteristic *createSurfaceCharacteristic(NimBLEService *service,
                                                     Surface surface,
@@ -393,6 +473,24 @@ private:
   volatile uint16_t otaDocumentsOwner_ = 0xffff;
   bool otaVerified_ = false;
   uint32_t otaResumeKey_ = 0;
+  pairing::Window pairingWindow_;
+  pairing::Connections<MYNEWT_VAL(BLE_MAX_CONNECTIONS)> connections_;
+  bool centralPairing_ = false;
+};
+
+// Keyboard-only pairing parameters while a central pairs with a peripheral
+// that shows a code (the user types it into the central), restored after.
+class CentralPairingScope {
+public:
+  explicit CentralPairingScope(Server &server) : server_(server) {
+    server_.beginCentralPairing();
+  }
+  ~CentralPairingScope() { server_.endCentralPairing(); }
+  CentralPairingScope(const CentralPairingScope &) = delete;
+  CentralPairingScope &operator=(const CentralPairingScope &) = delete;
+
+private:
+  Server &server_;
 };
 
 } // namespace radble

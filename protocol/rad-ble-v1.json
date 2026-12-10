@@ -22,6 +22,11 @@
     "DTT": "522b443a-4454-5400-0001-420badbabe69",
     "LKBX": "522b443a-4c4b-4258-0001-420badbabe69"
   },
+  "security": {
+    "modes": ["open", "paired"],
+    "pairing": "LE Secure Connections passkey entry: the device displays a six-digit code, the client types it",
+    "openWhenPaired": ["PROTOCOL_INFO", "DEVICE_NAME (read)"]
+  },
   "standardServices": {
     "deviceInformation": "180a",
     "battery": "180f"
@@ -103,10 +108,10 @@
     "invalid_args", "invalid_frame", "invalid_offset", "invalid_request",
     "invalid_session", "invalid_state", "invalid_value", "lease_conflict",
     "lease_expired", "lease_released", "lease_required", "network_failed", "not_ready",
-    "ota_not_started", "ota_unavailable", "out_of_memory",
+    "ota_not_started", "ota_unavailable", "out_of_memory", "pairing_required",
     "preflight_failed", "release_mismatch", "resource_unavailable",
     "resume_timeout", "sha_failed", "sha_mismatch", "signature_invalid",
-    "signature_required", "storage_failed", "unknown_path", "unsupported",
-    "unsupported_partition", "verify_failed", "write_failed"
+    "signature_required", "storage_failed", "unauthorized", "unknown_path",
+    "unsupported", "unsupported_partition", "verify_failed", "write_failed"
   ]
 }

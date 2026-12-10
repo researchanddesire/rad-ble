@@ -25,7 +25,34 @@
 #define RADBLE_ALLOW_UNSIGNED_OTA 0
 #endif
 
+#if defined(CONFIG_NIMBLE_CPP_IDF)
+#include "host/ble_hs.h"
+#else
+#include "nimble/nimble/host/include/host/ble_hs.h"
+#endif
+
+// NimBLE registers every Client Characteristic Configuration descriptor with
+// one permission set. It is only declared in a private header.
+extern "C" void ble_gatts_set_clt_cfg_perm_flags(uint8_t flags);
+
 namespace radble {
+
+static_assert(pairing::PROPERTY_READ == NIMBLE_PROPERTY::READ &&
+                  pairing::PROPERTY_WRITE_NR == NIMBLE_PROPERTY::WRITE_NR &&
+                  pairing::PROPERTY_WRITE == NIMBLE_PROPERTY::WRITE &&
+                  pairing::PROPERTY_READ_ENC == NIMBLE_PROPERTY::READ_ENC &&
+                  pairing::PROPERTY_READ_AUTHEN ==
+                      NIMBLE_PROPERTY::READ_AUTHEN &&
+                  pairing::PROPERTY_WRITE_ENC == NIMBLE_PROPERTY::WRITE_ENC &&
+                  pairing::PROPERTY_WRITE_AUTHEN ==
+                      NIMBLE_PROPERTY::WRITE_AUTHEN,
+              "pairing property bits must match NimBLE");
+
+uint16_t protectedProperties(uint16_t properties, Security security,
+                             bool openRead) {
+  return pairing::protect(properties, security, openRead);
+}
+
 namespace {
 
 // mbedTLS 3 (ESP-IDF 5, Arduino 3) dropped the *_ret SHA-256 functions that
@@ -261,6 +288,17 @@ bool hasChannel(const Config &config, Channel channel) {
   return (config.channels & static_cast<ChannelMask>(channel)) != 0;
 }
 
+// In Security::Paired a characteristic the product created before begin()
+// (legacy characteristics sharing a UUID) must already carry the protection
+// the server would give it.
+bool reusedCharacteristicProtected(const NimBLECharacteristic *characteristic,
+                                   Security security, bool openRead = false) {
+  if (characteristic == nullptr || security != Security::Paired)
+    return true;
+  const uint16_t properties = characteristic->getProperties();
+  return (pairing::protect(properties, security, openRead) & ~properties) == 0;
+}
+
 bool rejectConfig(const char *reason) {
   Serial.printf("[RAD BLE] invalid config: %s\n", reason);
   return false;
@@ -435,6 +473,19 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   begun_ = true;
   server_ = server;
   config_ = config;
+  if (config_.security == Security::Paired) {
+    // Subscriptions need a paired link too: characteristic flags do not
+    // protect their CCCDs. Applies to services registered after this call,
+    // so begin() must run before advertising starts.
+    ble_gatts_set_clt_cfg_perm_flags(BLE_ATT_F_READ | BLE_ATT_F_WRITE |
+                                     BLE_ATT_F_WRITE_ENC |
+                                     BLE_ATT_F_WRITE_AUTHEN);
+    // Every protected attribute then needs an authenticated LE Secure
+    // Connections key, and legacy pairing is refused.
+    ble_hs_cfg.sm_sc_only = 1;
+    applyPairingSecurity();
+  }
+  const Security security = config_.security;
   deviceName_ = loadDeviceName(config_.identity.deviceName == nullptr
                                    ? config_.identity.deviceType
                                    : config_.identity.deviceName);
@@ -474,11 +525,14 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                      characteristicUuidValue);
   deviceNameCharacteristic_ =
       service_->getCharacteristic(characteristicUuidValue);
+  if (!reusedCharacteristicProtected(deviceNameCharacteristic_, security, true))
+    return rejectConfig("device name characteristic is not protected");
   if (deviceNameCharacteristic_ == nullptr) {
     deviceNameCharacteristic_ = service_->createCharacteristic(
         characteristicUuidValue,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
-            NIMBLE_PROPERTY::NOTIFY,
+        protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
+                                NIMBLE_PROPERTY::NOTIFY,
+                            security, true),
         MAX_MESSAGE_BYTES);
     deviceNameCharacteristic_->setCallbacks(
         new WriteCallbacks(this, QUEUE_DEVICE_NAME));
@@ -490,17 +544,25 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                      characteristicUuidValue);
   deviceIdentityCharacteristic_ =
       service_->getCharacteristic(characteristicUuidValue);
+  if (!reusedCharacteristicProtected(deviceIdentityCharacteristic_, security))
+    return rejectConfig("device identity characteristic is not protected");
   if (deviceIdentityCharacteristic_ == nullptr)
     deviceIdentityCharacteristic_ = service_->createCharacteristic(
-        characteristicUuidValue, NIMBLE_PROPERTY::READ, MAX_MESSAGE_BYTES);
+        characteristicUuidValue,
+        protectedProperties(NIMBLE_PROPERTY::READ, security),
+        MAX_MESSAGE_BYTES);
   deviceIdentityCharacteristic_->setValue(deviceIdentityJson().c_str());
 
   characteristicUuid(config_.identity.serviceUuid,
                      CATALOG_CHARACTERISTIC_SUFFIX, characteristicUuidValue);
   auto *catalog = service_->getCharacteristic(characteristicUuidValue);
+  if (!reusedCharacteristicProtected(catalog, security))
+    return rejectConfig("catalog characteristic is not protected");
   if (catalog == nullptr)
     catalog = service_->createCharacteristic(
-        characteristicUuidValue, NIMBLE_PROPERTY::READ, MAX_MESSAGE_BYTES);
+        characteristicUuidValue,
+        protectedProperties(NIMBLE_PROPERTY::READ, security),
+        MAX_MESSAGE_BYTES);
   const String firstCatalogPage = catalogPageJson(0, 1);
   if (firstCatalogPage.length() > MAX_MESSAGE_BYTES)
     return false;
@@ -509,10 +571,14 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   characteristicUuid(config_.identity.serviceUuid,
                      REQUEST_CHARACTERISTIC_SUFFIX, characteristicUuidValue);
   auto *request = service_->getCharacteristic(characteristicUuidValue);
+  if (!reusedCharacteristicProtected(request, security))
+    return rejectConfig("request characteristic is not protected");
   if (request == nullptr) {
     request = service_->createCharacteristic(
         characteristicUuidValue,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR, MAX_MESSAGE_BYTES);
+        protectedProperties(NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR,
+                            security),
+        MAX_MESSAGE_BYTES);
     request->setCallbacks(new WriteCallbacks(this, QUEUE_REQUEST));
   }
 
@@ -520,7 +586,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                      RESPONSE_CHARACTERISTIC_SUFFIX, characteristicUuidValue);
   responseCharacteristic_ = service_->createCharacteristic(
       characteristicUuidValue,
-      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::INDICATE, MAX_MESSAGE_BYTES);
+      protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::INDICATE,
+                          security),
+      MAX_MESSAGE_BYTES);
   // NimBLE's readable value keeps its capacity when shortened. Reserve it
   // before serving traffic so later full readbacks cannot fail to grow.
   static constexpr char ready[] =
@@ -536,7 +604,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   characteristicUuid(config_.identity.serviceUuid, EVENT_CHARACTERISTIC_SUFFIX,
                      characteristicUuidValue);
   eventCharacteristic_ = service_->createCharacteristic(
-      characteristicUuidValue, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
+      characteristicUuidValue,
+      protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
+                          security),
       MAX_MESSAGE_BYTES);
   eventCharacteristic_->setValue(R"({"event":"ready"})");
 
@@ -544,11 +614,16 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                      characteristicUuidValue);
   surfaces_[static_cast<size_t>(Surface::State)] =
       service_->getCharacteristic(characteristicUuidValue);
+  if (!reusedCharacteristicProtected(
+          surfaces_[static_cast<size_t>(Surface::State)], security))
+    return rejectConfig("state characteristic is not protected");
   if (surfaces_[static_cast<size_t>(Surface::State)] == nullptr)
     surfaces_[static_cast<size_t>(Surface::State)] =
         service_->createCharacteristic(
             characteristicUuidValue,
-            NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY, MAX_MESSAGE_BYTES);
+            protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
+                                security),
+            MAX_MESSAGE_BYTES);
 
   // One stable, common subscription for the user-facing state that matters
   // most. Product adapters keep this compact and change-driven so clients do
@@ -559,11 +634,16 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                      characteristicUuidValue);
   surfaces_[static_cast<size_t>(Surface::Essential)] =
       service_->getCharacteristic(characteristicUuidValue);
+  if (!reusedCharacteristicProtected(
+          surfaces_[static_cast<size_t>(Surface::Essential)], security))
+    return rejectConfig("essential state characteristic is not protected");
   if (surfaces_[static_cast<size_t>(Surface::Essential)] == nullptr)
     surfaces_[static_cast<size_t>(Surface::Essential)] =
         service_->createCharacteristic(
             characteristicUuidValue,
-            NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY, MAX_MESSAGE_BYTES);
+            protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
+                                security),
+            MAX_MESSAGE_BYTES);
 
   if (hasChannel(config_, CHANNEL_SENSOR_STREAM)) {
     characteristicUuid(config_.identity.serviceUuid,
@@ -571,7 +651,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                        characteristicUuidValue);
     streamCharacteristic_ = service_->createCharacteristic(
         characteristicUuidValue,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY, MAX_MESSAGE_BYTES);
+        protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
+                            security),
+        MAX_MESSAGE_BYTES);
   }
 
 #ifndef RADBLE_OMIT_SURFACE_CHARACTERISTICS
@@ -657,8 +739,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                        characteristicUuidValue);
     otaControlCharacteristic_ = service_->createCharacteristic(
         characteristicUuidValue,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
-            NIMBLE_PROPERTY::INDICATE,
+        protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
+                                NIMBLE_PROPERTY::INDICATE,
+                            security),
         MAX_MESSAGE_BYTES);
     // Fixed from here on: the host task restores it after every write.
     otaControlValue_ =
@@ -674,7 +757,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                        OTA_DATA_CHARACTERISTIC_SUFFIX, characteristicUuidValue);
     auto *otaData = service_->createCharacteristic(
         characteristicUuidValue,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR, MAX_MESSAGE_BYTES);
+        protectedProperties(NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR,
+                            security),
+        MAX_MESSAGE_BYTES);
     otaData->setCallbacks(new WriteCallbacks(this, QUEUE_OTA_DATA));
 
     characteristicUuid(config_.identity.serviceUuid,
@@ -682,7 +767,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
                        characteristicUuidValue);
     otaStatusCharacteristic_ = service_->createCharacteristic(
         characteristicUuidValue,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY, MAX_MESSAGE_BYTES);
+        protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
+                            security),
+        MAX_MESSAGE_BYTES);
     otaStatusCharacteristic_->setValue(R"({"stage":"idle","ok":true})");
   }
 
@@ -708,7 +795,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
     snprintf(serial, sizeof(serial), "%04lx%08lx",
              static_cast<unsigned long>((efuseMac >> 32) & 0xffffU),
              static_cast<unsigned long>(efuseMac & 0xffffffffU));
-    deviceInfo->createCharacteristic("2A25", NIMBLE_PROPERTY::READ)
+    deviceInfo
+        ->createCharacteristic(
+            "2A25", protectedProperties(NIMBLE_PROPERTY::READ, security))
         ->setValue(serial);
   }
   if (deviceInfo->getCharacteristic("2A27") == nullptr)
@@ -716,7 +805,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
         ->setValue(String(ESP.getChipModel()) + " rev " +
                    String(ESP.getChipRevision()));
   if (deviceInfo->getCharacteristic("2A28") == nullptr)
-    deviceInfo->createCharacteristic("2A28", NIMBLE_PROPERTY::READ)
+    deviceInfo
+        ->createCharacteristic(
+            "2A28", protectedProperties(NIMBLE_PROPERTY::READ, security))
         ->setValue(config_.identity.build == nullptr ? "unknown"
                                                      : config_.identity.build);
 
@@ -729,7 +820,9 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
     batteryCharacteristic_ = batteryService->getCharacteristic("2A19");
     if (batteryCharacteristic_ == nullptr) {
       batteryCharacteristic_ = batteryService->createCharacteristic(
-          "2A19", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+          "2A19",
+          protectedProperties(NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
+                              security));
       uint8_t initialLevel = 0;
       batteryCharacteristic_->setValue(&initialLevel, 1);
     }
@@ -771,6 +864,8 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   Serial.printf("[RAD BLE] v1 service ready for %s (%u resources)\n",
                 config_.identity.deviceType,
                 static_cast<unsigned>(config_.resourceCount));
+  Serial.printf("[RAD BLE] security=%s pairings=%d\n",
+                securityName(config_.security), pairingCount());
   Serial.printf("[RAD BLE] device name loaded name=\"%s\" source=%s\n",
                 deviceName_.c_str(),
                 deviceName_ == config_.identity.deviceType ? "default"
@@ -867,8 +962,9 @@ Server::createSurfaceCharacteristic(NimBLEService *service, Surface surface,
   uint16_t properties = NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY;
   if (writable)
     properties |= NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR;
-  auto *characteristic =
-      service->createCharacteristic(uuid, properties, MAX_MESSAGE_BYTES);
+  auto *characteristic = service->createCharacteristic(
+      uuid, protectedProperties(properties, config_.security),
+      MAX_MESSAGE_BYTES);
   characteristic->setValue("[]");
   if (writable)
     characteristic->setCallbacks(
@@ -1216,6 +1312,7 @@ void Server::runTimers() {
   if (otaDocumentsOwner_ == 0xffff &&
       (otaProvenanceTotal_ != 0 || otaManifestTotal_ != 0))
     clearOtaDocuments();
+  servicePairing();
   if (millis() - lastRefreshAt_ >= 250)
     refreshSnapshots();
   publishScheduledStream();
@@ -1307,6 +1404,8 @@ void Server::dispatchRequest(const QueueMessage &message) {
     return;
   }
   const uint32_t id = check.id;
+  if (refuseUnpaired(message.connectionHandle, id))
+    return;
   if (replayResponse(message.connectionHandle, id))
     return;
   String operation = document["op"] | "";
@@ -1631,6 +1730,8 @@ Server::dispatchToHandlers(uint16_t connection, uint32_t id,
                 "Direct OTA owns the device", "{}", before, before);
       return;
     }
+    if (refuseUnauthorized(connection, id, operation, document, before))
+      return;
     sendStage(connection, id, "accepted", true, "", "", "{}",
               before, before);
     // A disconnect may have released this lease during indication retries.
@@ -1719,6 +1820,14 @@ Server::runServerOperation(uint16_t connection, const String &operation,
 }
 
 void Server::dispatchOtaData(const QueueMessage &message) {
+  if (config_.security == Security::Paired &&
+      !connectionPaired(message.connectionHandle)) {
+    // The OTA data characteristic needs a paired link; this only guards a
+    // product that created it itself without protection.
+    publishOtaStatus(
+        R"({"stage":"failed","ok":false,"code":"pairing_required"})");
+    return;
+  }
   if (!hasChannel(config_, CHANNEL_APPLICATION_OTA)) {
     publishOtaStatus(
         R"({"stage":"failed","ok":false,"code":"ota_unavailable"})");
@@ -2394,6 +2503,11 @@ void Server::expireOtaResume() {
 
 // Runs on the NimBLE host task. The event is published by the server task.
 void Server::onConnect(uint16_t connectionHandle) {
+  {
+    const auto critical = ble_npl_hw_enter_critical();
+    connections_.add(connectionHandle, millis());
+    ble_npl_hw_exit_critical(critical);
+  }
   if (!postControl(connectionHandle, CONTROL_CONNECT) && running_)
     Serial.println("[RAD BLE] connect event dropped: control queue full");
 }
@@ -2406,6 +2520,25 @@ void Server::onDisconnect(uint16_t connectionHandle) {
   const auto critical = ble_npl_hw_enter_critical();
   responseSessions_.close(connectionHandle);
   ble_npl_hw_exit_critical(critical);
+  {
+    const auto pairingCritical = ble_npl_hw_enter_critical();
+    const auto seen = connections_.snapshot();
+    connections_.remove(connectionHandle);
+    ble_npl_hw_exit_critical(pairingCritical);
+    // A code on screen belonged to this connection when no other unpaired
+    // connection could have asked for it.
+    if (config_.security == Security::Paired &&
+        pairingWindow_.passkeyShown() &&
+        decltype(connections_)::otherUnpaired(
+            seen, connectionHandle,
+            [this](uint16_t handle) { return connectionPaired(handle); }) ==
+            0) {
+      pairingWindow_.clearPasskey();
+      Serial.println("[RAD BLE] pairing ended: client disconnected");
+      if (config_.pairing.pairingFinished != nullptr)
+        config_.pairing.pairingFinished(false, config_.context);
+    }
+  }
   onStateSubscribe(connectionHandle, 0);
   // The server task frees the staged documents (runTimers).
   if (otaDocumentsOwner_ == connectionHandle)
@@ -2457,6 +2590,11 @@ void Server::onStateSubscribe(uint16_t connectionHandle, uint16_t subValue) {
   if (config_.callbacks.readSnapshotHandler == nullptr ||
       connectionHandle == BLE_HS_CONN_HANDLE_NONE)
     return;
+  // State notifications go to each subscriber directly, past NimBLE's own
+  // subscription check, so only a paired link may subscribe.
+  if ((subValue & 1U) != 0 && config_.security == Security::Paired &&
+      !connectionPaired(connectionHandle))
+    subValue = 0;
   const auto critical = ble_npl_hw_enter_critical();
   for (auto &handle : stateSubscribers_)
     if (handle == connectionHandle)
@@ -2681,7 +2819,7 @@ String Server::protocolInfoJson(bool compact) const {
   document["libraryVersion"] = LIBRARY_VERSION;
   document["deviceType"] = config_.identity.deviceType;
   document["serviceUuid"] = config_.identity.serviceUuid;
-  document["security"] = "open";
+  document["security"] = securityName(config_.security);
   document["directOta"] = hasChannel(config_, CHANNEL_APPLICATION_OTA);
   document["directFilesystemOta"] = hasChannel(config_, CHANNEL_FILESYSTEM_OTA);
   document["channels"] = config_.channels;
@@ -2847,6 +2985,255 @@ void Server::sendSerialized(uint16_t connectionHandle, response::Text payload,
 #ifdef RADBLE_VERBOSE_LOG
   logResponse(payload);
 #endif
+}
+
+// Pairing (Security::Paired). The window, the code on screen and the grace
+// period follow RadBlePairing.h; this applies them to NimBLE.
+
+bool Server::connectionPaired(uint16_t connectionHandle) const {
+  if (connectionHandle == BLE_HS_CONN_HANDLE_NONE)
+    return false;
+  ble_gap_conn_desc description{};
+  if (ble_gap_conn_find(connectionHandle, &description) != 0)
+    return false;
+  return pairing::isPaired(
+      {description.sec_state.encrypted == 1,
+       description.sec_state.authenticated == 1,
+       description.sec_state.bonded == 1,
+       static_cast<uint8_t>(description.sec_state.key_size)});
+}
+
+// NimBLE reads these at each pairing request. Inside the window the device
+// displays a code for the client to type (passkey entry) and keeps the
+// result. Outside it the device has no input or output, so a pairing can only
+// be Just Works: unauthenticated, never allowed near a protected
+// characteristic, and not bonded.
+void Server::applyPairingSecurity() {
+  if (config_.security != Security::Paired || centralPairing_)
+    return;
+  const bool open = pairingWindow_.isOpen();
+  NimBLEDevice::setSecurityAuth(open, true, true);
+  NimBLEDevice::setSecurityIOCap(open ? BLE_HS_IO_DISPLAY_ONLY
+                                      : BLE_HS_IO_NO_INPUT_OUTPUT);
+}
+
+bool Server::openPairingWindow(uint32_t durationMs) {
+  if (config_.security != Security::Paired)
+    return false;
+  const uint32_t duration = durationMs != 0 ? durationMs
+                            : config_.pairingWindowMs != 0
+                                ? config_.pairingWindowMs
+                                : DEFAULT_PAIRING_WINDOW_MS;
+  {
+    const auto critical = ble_npl_hw_enter_critical();
+    pairingWindow_.open(millis(), duration);
+    ble_npl_hw_exit_critical(critical);
+  }
+  applyPairingSecurity();
+  Serial.printf("[RAD BLE] pairing window open for %lu s (pairings=%d)\n",
+                static_cast<unsigned long>(duration / 1000U), pairingCount());
+  if (config_.pairing.windowChanged != nullptr)
+    config_.pairing.windowChanged(true, config_.context);
+  return true;
+}
+
+void Server::closePairingWindow() {
+  bool wasOpen;
+  {
+    const auto critical = ble_npl_hw_enter_critical();
+    wasOpen = pairingWindow_.isOpen();
+    pairingWindow_.close();
+    ble_npl_hw_exit_critical(critical);
+  }
+  if (!wasOpen)
+    return;
+  applyPairingSecurity();
+  Serial.println("[RAD BLE] pairing window closed");
+  if (config_.pairing.windowChanged != nullptr)
+    config_.pairing.windowChanged(false, config_.context);
+}
+
+bool Server::pairingWindowOpen() const { return pairingWindow_.isOpen(); }
+
+bool Server::forgetAllPairings() {
+  const bool removed = NimBLEDevice::deleteAllBonds();
+  Serial.printf("[RAD BLE] pairings forgotten ok=%u remaining=%d\n",
+                removed ? 1U : 0U, pairingCount());
+  return removed;
+}
+
+int Server::pairingCount() const { return NimBLEDevice::getNumBonds(); }
+
+uint32_t Server::onPassKeyDisplay() {
+  const uint32_t code = pairing::passkey([] { return esp_random(); });
+  bool show;
+  {
+    const auto critical = ble_npl_hw_enter_critical();
+    show = config_.security == Security::Paired && pairingWindow_.isOpen();
+    if (show)
+      pairingWindow_.notePasskeyShown();
+    ble_npl_hw_exit_critical(critical);
+  }
+  // Outside a window no code is shown, so a pairing that asks for one fails.
+  if (!show)
+    return code;
+#ifdef RADBLE_LOG_PASSKEY
+  // Test builds only: lets bench automation pair over a serial cable.
+  Serial.printf("[RAD BLE] pairing code %06lu\n",
+                static_cast<unsigned long>(code));
+#else
+  Serial.println("[RAD BLE] pairing code shown");
+#endif
+  if (config_.pairing.showPasskey != nullptr)
+    config_.pairing.showPasskey(code, config_.context);
+  return code;
+}
+
+void Server::onConfirmPassKey(NimBLEConnInfo &connection, uint32_t) {
+  // Numeric comparison is never offered (the device has no yes/no input in
+  // the pairing parameters); refuse it rather than NimBLE's auto-accept.
+  NimBLEDevice::injectConfirmPasskey(connection, false);
+}
+
+void Server::onAuthenticationComplete(NimBLEConnInfo &connection) {
+  if (config_.security != Security::Paired)
+    return;
+  const pairing::LinkSecurity link{connection.isEncrypted(),
+                                   connection.isAuthenticated(),
+                                   connection.isBonded(),
+                                   connection.getSecKeySize()};
+  bool shown;
+  {
+    const auto critical = ble_npl_hw_enter_critical();
+    shown = pairingWindow_.passkeyShown();
+    ble_npl_hw_exit_critical(critical);
+  }
+  const pairing::AuthenticationDecision decision =
+      pairing::decideAuthentication(config_.security, link, shown);
+  Serial.printf("[RAD BLE] link security conn=%u encrypted=%u "
+                "authenticated=%u bonded=%u key=%u\n",
+                connection.getConnHandle(), link.encrypted ? 1U : 0U,
+                link.authenticated ? 1U : 0U, link.bonded ? 1U : 0U,
+                static_cast<unsigned>(link.keySize));
+  if (decision.deleteBond)
+    NimBLEDevice::deleteBond(connection.getIdAddress());
+  if (decision.drop && server_ != nullptr)
+    server_->disconnect(connection.getConnHandle());
+  if (decision.reportFailed) {
+    const auto critical = ble_npl_hw_enter_critical();
+    pairingWindow_.clearPasskey();
+    ble_npl_hw_exit_critical(critical);
+    Serial.println("[RAD BLE] pairing failed");
+    if (config_.pairing.pairingFinished != nullptr)
+      config_.pairing.pairingFinished(false, config_.context);
+  }
+  if (decision.reportPaired) {
+    Serial.printf("[RAD BLE] paired conn=%u pairings=%d\n",
+                  connection.getConnHandle(), pairingCount());
+    if (config_.pairing.pairingFinished != nullptr)
+      config_.pairing.pairingFinished(true, config_.context);
+    // One pairing per window: a second client needs another press.
+    closePairingWindow();
+  }
+}
+
+void Server::beginCentralPairing() {
+  centralPairing_ = true;
+  // The peripheral shows a code and the user types it here.
+  NimBLEDevice::setSecurityAuth(true, true, true);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_KEYBOARD_ONLY);
+}
+
+void Server::endCentralPairing() {
+  centralPairing_ = false;
+  if (config_.security == Security::Paired) {
+    applyPairingSecurity();
+    return;
+  }
+  // An open server never pairs as a peripheral.
+  NimBLEDevice::setSecurityAuth(false, false, false);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+}
+
+void Server::servicePairing() {
+  if (config_.security != Security::Paired)
+    return;
+  const uint32_t now = millis();
+  bool expired;
+  {
+    const auto critical = ble_npl_hw_enter_critical();
+    expired = pairingWindow_.expire(now);
+    ble_npl_hw_exit_critical(critical);
+  }
+  if (expired) {
+    applyPairingSecurity();
+    Serial.println("[RAD BLE] pairing window timed out");
+    if (config_.pairing.windowChanged != nullptr)
+      config_.pairing.windowChanged(false, config_.context);
+  }
+
+  decltype(connections_)::Snapshot seen;
+  {
+    const auto critical = ble_npl_hw_enter_critical();
+    seen = connections_.snapshot();
+    ble_npl_hw_exit_critical(critical);
+  }
+  for (const auto &entry : seen) {
+    if (!decltype(connections_)::graceExpired(entry, now,
+                                              UNPAIRED_CONNECTION_GRACE_MS) ||
+        connectionPaired(entry.handle))
+      continue;
+    {
+      const auto critical = ble_npl_hw_enter_critical();
+      connections_.markDropRequested(entry.handle);
+      ble_npl_hw_exit_critical(critical);
+    }
+    Serial.printf("[RAD BLE] dropping conn=%u: not paired after %lu s\n",
+                  entry.handle,
+                  static_cast<unsigned long>(UNPAIRED_CONNECTION_GRACE_MS /
+                                             1000U));
+    if (server_ != nullptr)
+      server_->disconnect(entry.handle);
+  }
+}
+
+// Every request needs a paired link in Security::Paired. Protected
+// characteristics already refuse other links; this also covers a product
+// characteristic that feeds the server without protection.
+bool Server::refuseUnpaired(uint16_t connection, uint32_t id) {
+  if (config_.security != Security::Paired)
+    return false;
+  const char *code =
+      pairing::requestRefusal(config_.security, connectionPaired(connection));
+  if (code == nullptr)
+    return false;
+  sendStage(connection, id, "failed", false, code,
+            "Pair with the device first", "{}", "", "");
+  return true;
+}
+
+// The product's authorizeHandler, out of line so its Result is not on the
+// frame that runs the product's command handler.
+__attribute__((noinline)) bool
+Server::refuseUnauthorized(uint16_t connection, uint32_t id,
+                           const String &operation, JsonDocument &document,
+                           const String &before) {
+  if (config_.callbacks.authorizeHandler == nullptr)
+    return false;
+  const String path = document["path"] | "";
+  const AccessRequest request{connection, operation.c_str(), path.c_str(),
+                              document["lease"] | 0U,
+                              connectionPaired(connection)};
+  const Result verdict =
+      config_.callbacks.authorizeHandler(request, config_.context);
+  if (verdict.ok)
+    return false;
+  Serial.printf("[RAD BLE] refused conn=%u op=%s code=%s\n", connection,
+                operation.c_str(), verdict.code.c_str());
+  sendStage(connection, id, "failed", false,
+            verdict.code.isEmpty() ? "unauthorized" : verdict.code,
+            verdict.message, "{}", before, before);
+  return true;
 }
 
 } // namespace radble
