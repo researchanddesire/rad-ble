@@ -1313,7 +1313,11 @@ void Server::runTimers() {
       (otaProvenanceTotal_ != 0 || otaManifestTotal_ != 0))
     clearOtaDocuments();
   servicePairing();
-  if (millis() - lastRefreshAt_ >= 250)
+  // Snapshots are for clients. Rebuilding them four times a second with
+  // nobody connected only allocated and freed memory (about 44 KB a second
+  // on the OSSM). processControl refreshes them when a client connects.
+  if ((server_ == nullptr || server_->getConnectedCount() > 0) &&
+      millis() - lastRefreshAt_ >= 250)
     refreshSnapshots();
   publishScheduledStream();
 }
@@ -1348,10 +1352,14 @@ bool Server::processControl() {
     handled = true;
     if (control.kind == CONTROL_DISCONNECT)
       handleDisconnect(control.connectionHandle);
-    else if (control.kind == CONTROL_CONNECT)
+    else if (control.kind == CONTROL_CONNECT) {
+      // The values a client reads were last refreshed while one was
+      // connected (runTimers): bring them up to date for this one.
+      refreshSnapshots();
       // Connection handles are not published: they identify clients to
       // every subscriber.
       publishEvent(R"({"event":"ble.connected"})");
+    }
   }
   return handled;
 }
