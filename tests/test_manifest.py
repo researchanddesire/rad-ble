@@ -32,6 +32,15 @@ class ManifestTests(unittest.TestCase):
             else:
                 self.assertIn("channel", item, name)
 
+    def test_security_modes_match_the_library(self):
+        # RadBlePairing.h securityName() reports these in Protocol Info.
+        self.assertEqual(self.data["security"]["modes"], ["open", "paired"])
+        header = (ROOT / "src" / "RadBlePairing.h").read_text()
+        for mode in self.data["security"]["modes"]:
+            self.assertIn(f'"{mode}"', header)
+        self.assertIn("pairing_required", self.data["errors"])
+        self.assertIn("unauthorized", self.data["errors"])
+
     def test_operations_and_errors_are_unique(self):
         operations = list(self.data["operations"].values())
         self.assertEqual(len(operations), len(set(operations)))

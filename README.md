@@ -188,6 +188,100 @@ platforms and ArduinoJson. A `v*` tag publishes a release only if it points at
 a commit on `main` and matches the version in `library.json`; the release
 carries a `SHA256SUMS` file.
 
+## Pairing
+
+`Config::security` chooses how the server protects its characteristics.
+`Security::Open` (the default) needs no pairing. `Security::Paired` requires
+LE Secure Connections passkey pairing with bonding: a client pairs only while
+the product's pairing window is open, by typing the six-digit code the product
+shows. A paired client reconnects later without the window.
+
+In `Security::Paired`:
+
+- Every characteristic needs an encrypted link with a key from that pairing,
+  except Protocol Info, reading the Device Name, and the Device Information
+  manufacturer, model, firmware and hardware fields. Subscriptions need it too.
+  Clients should read a protected characteristic (Device Identity) right after
+  connecting: that is what makes the phone or computer ask for the code.
+  Writes without response never start pairing.
+- Requests from an unpaired link are refused with `pairing_required`, and a
+  link that has not paired within 60 seconds is dropped, so a client that
+  connects and stays connected cannot keep the owner out.
+- Outside the window the device offers no way to enter a code, so a pairing
+  can only be unauthenticated; the server deletes its bond and drops it.
+- Protocol Info reports `"security":"paired"`. Clients that accept only
+  `"open"` refuse such a device, so release client support for `"paired"`
+  and `pairing_required` before a product turns it on.
+
+Integrating it:
+
+```cpp
+config.security = radble::Security::Paired;
+config.pairing = {showPasskey, pairingFinished, windowChanged};
+```
+
+- Call `server.openPairingWindow()` (default 2 minutes, or
+  `Config::pairingWindowMs`) only from a physical action on the product: a real
+  button or encoder press, or a setup page the user opened with them. Never
+  open it from a Bluetooth request such as `input.emit`, which can drive the
+  same state machine events as the buttons. The window closes after one
+  successful pairing.
+- `pairing.showPasskey(code, context)` runs when a client starts pairing
+  inside the window. Draw the code zero-padded to six digits until
+  `pairingFinished` or `windowChanged(false)`. These callbacks run on the
+  NimBLE host task: hand the drawing to the product's UI task.
+- Forward `onPassKeyDisplay`, `onConfirmPassKey` and `onAuthenticationComplete`
+  from the product's `NimBLEServerCallbacks` to the server, as with
+  `onConnect` and `onDisconnect`. Do not call `NimBLEDevice::setSecurityPasskey`:
+  the server supplies a fresh code for every pairing.
+- Create the product's own characteristics (legacy services sharing the
+  device) with `radble::protectedProperties(properties, config.security)`
+  before `begin()`. `begin()` refuses a characteristic it reuses (request,
+  state, ...) that lacks the protection.
+- Offer "forget Bluetooth devices" with `server.forgetAllPairings()`, and tell
+  the user to remove the device from their phone's or computer's Bluetooth
+  settings as well: iOS, macOS and Windows cannot pair again until they do.
+  NimBLE will not remove a bond while the device advertises or scans, so the
+  server pauses advertising around the removal and restarts it; a product
+  that scans as a central stops its scan first.
+- NimBLE stores 3 bonds by default and replaces the oldest when full. Raise it
+  with `-D CONFIG_BT_NIMBLE_MAX_BONDS=4` and keep `CONFIG_BT_NIMBLE_MAX_CCCDS`
+  at least bonds times subscribable characteristics.
+- Pairing runs P-256 on the NimBLE host task; measure its stack high-water
+  mark on the product.
+- Define `RADBLE_LOG_PASSKEY` only in test builds: it prints the code on
+  serial so bench automation can pair.
+
+Pairing from a Windows bench script (WinRT custom pairing, for example over a
+Bleak connection):
+
+- Run it in the logged-in desktop session. From a service or an SSH session,
+  `PairAsync` returns `Failed` at once without reaching the device.
+- Ask for `DevicePairingKinds.ProvidePin` only, with protection level
+  `EncryptionAndAuthentication`, and answer the request with
+  `args.accept_with_pin(code)` (Python WinRT projection).
+- Open the window on the device first; outside it Windows can only get an
+  unauthenticated pairing, which the device refuses.
+- A failed connection attempt can leave Windows holding the link, and the
+  device then stops advertising until it drops.
+
+A product that also pairs as a central (the RADR with an OSSM) wraps the
+client's `secureConnection()` in `radble::CentralPairingScope scope(server);`:
+NimBLE has one set of pairing parameters for both roles, and the scope makes
+the central keyboard-only (the user types the peripheral's code) and restores
+the server's afterwards. Answer the client's `onPassKeyEntry` with
+`NimBLEDevice::injectPassKey`, and override NimBLE's client defaults that
+inject 123456 and accept any numeric comparison.
+
+`Callbacks::authorizeHandler` (optional, both modes) runs before every
+operation that needs the control lease, including the server's own Wi-Fi,
+device name, restart and OTA operations. It receives the connection,
+operation, path, lease and whether the link is paired; a failure it returns
+goes back to the client. Products use it to refuse operations by state or to
+ask for consent on the device.
+
+`examples/PairedServer` shows the whole integration.
+
 ## Protocol contract
 
 [`protocol/rad-ble-v1.json`](protocol/rad-ble-v1.json) is authoritative for product service UUIDs, characteristic suffixes and properties, operations, error codes, and size limits. Generated C++ and TypeScript constants keep firmware and clients aligned.

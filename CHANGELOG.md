@@ -6,6 +6,10 @@
 - Add `Config::otaVerification` (trusted keys, device type, hardware variant, track, downgrades) and the optional `callbacks.otaVerifyHandler`. The defaults need no product code.
 - `ota.capabilities` reports `"verified"` from the build and the provenance and manifest size limits.
 - Development builds may define `RADBLE_ALLOW_UNSIGNED_OTA=1` to install images without provenance.
+- Add `Config::security`. `Security::Open` (the default) keeps today's behaviour. `Security::Paired` requires LE Secure Connections passkey pairing with bonding: the device shows a six-digit code and the client types it, only while a pairing window the product opened from a physical action is open. Every characteristic except Protocol Info, the Device Name read and the public Device Information fields then needs a paired link, subscriptions included; requests from an unpaired link are refused with `pairing_required`, and a link that has not paired within 60 seconds is dropped. Protocol Info reports `"security":"paired"`. See "Pairing" in the README.
+- Add `Server::openPairingWindow`, `closePairingWindow`, `forgetAllPairings`, `pairingCount`, `connectionPaired`, the `onPassKeyDisplay`, `onConfirmPassKey` and `onAuthenticationComplete` forwards, `Config::pairing` callbacks, `protectedProperties()` for a product's own characteristics, `CentralPairingScope` for products that also pair as a central, and the `RADBLE_HAS_PAIRING` macro.
+- Add the optional `authorizeHandler` callback, consulted before every operation that needs the control lease (the server's own Wi-Fi, device name, restart and OTA operations included) with the connection's paired state. A failure it returns is sent to the client.
+- Add the `pairing_required` and `unauthorized` error codes and the manifest's `security` section (`RAD_BLE_SECURITY_MODES` in generated TypeScript).
 
 Hardening (no wire format changes for existing clients except where noted):
 
