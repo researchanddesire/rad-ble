@@ -26,6 +26,11 @@ inline const char *securityName(Security security) {
 
 // How long a pairing window stays open when the product does not say.
 inline constexpr uint32_t DEFAULT_PAIRING_WINDOW_MS = 120000;
+// A window whose time runs out while a code is on screen stays open until
+// that pairing ends, so its result is reported. The Security Manager ends a
+// pairing 30 s after its last message; this bounds the wait if no result
+// arrives at all.
+inline constexpr uint32_t PAIRING_FINISH_GRACE_MS = 35000;
 // A connection that has not paired by then is dropped (Paired mode only), so
 // a client that connects and stays connected cannot keep the owner out.
 inline constexpr uint32_t UNPAIRED_CONNECTION_GRACE_MS = 60000;
@@ -154,17 +159,37 @@ public:
     open_ = true;
     closesAt_ = now + (durationMs == 0 ? DEFAULT_PAIRING_WINDOW_MS : durationMs);
     passkeyShown_ = false;
+    holdNoted_ = false;
   }
   void close() {
     open_ = false;
     passkeyShown_ = false;
   }
   bool isOpen() const { return open_; }
-  // Closes an expired window. True once, when it closed.
+  // A new pairing may show its code: the window is open and its time has
+  // not run out.
+  bool acceptsPairing(uint32_t now) const {
+    return open_ && !deadlinePassed(now, closesAt_);
+  }
+  // Closes an expired window. True once, when it closed. A window whose time
+  // ran out while a code was on screen stays open for that pairing until it
+  // ends (clearPasskey) or PAIRING_FINISH_GRACE_MS more have passed.
   bool expire(uint32_t now) {
     if (!open_ || !deadlinePassed(now, closesAt_))
       return false;
+    if (passkeyShown_ &&
+        !deadlinePassed(now, closesAt_ + PAIRING_FINISH_GRACE_MS))
+      return false;
     close();
+    return true;
+  }
+  // True once per window, when expire() first keeps it open for the pairing
+  // in progress.
+  bool takeHoldNotice(uint32_t now) {
+    if (holdNoted_ || !open_ || !passkeyShown_ ||
+        !deadlinePassed(now, closesAt_))
+      return false;
+    holdNoted_ = true;
     return true;
   }
   // A code was shown for a pairing in this window.
@@ -175,6 +200,7 @@ public:
 private:
   bool open_ = false;
   bool passkeyShown_ = false;
+  bool holdNoted_ = false;
   uint32_t closesAt_ = 0;
 };
 

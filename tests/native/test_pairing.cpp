@@ -183,11 +183,10 @@ void testWindowLifecycle() {
   EXPECT(!window.passkeyShown());  // no window, no code
   window.open(1000, 5000);
   EXPECT(window.isOpen());
+  EXPECT(window.acceptsPairing(5999));
   EXPECT(!window.expire(5999));
-  window.notePasskeyShown();
-  EXPECT(window.passkeyShown());
-  EXPECT(window.expire(6000));
-  EXPECT(!window.isOpen() && !window.passkeyShown());
+  EXPECT(window.expire(6000));  // no code on screen: closes on time
+  EXPECT(!window.isOpen() && !window.acceptsPairing(6000));
   EXPECT(!window.expire(7000));  // reports once
   window.open(10, 0);            // 0 = default duration
   EXPECT(!window.expire(10 + radble::DEFAULT_PAIRING_WINDOW_MS - 1));
@@ -199,6 +198,67 @@ void testWindowLifecycle() {
   window.open(0, 1000);
   window.close();
   EXPECT(!window.isOpen() && !window.expire(5000));
+}
+
+// rad-app#3416: the time ran out while the person was typing the code. The
+// window stays open for that pairing so the product can show its result.
+void testWindowHoldsThePairingInProgress() {
+  const uint32_t grace = radble::PAIRING_FINISH_GRACE_MS;
+  pairing::Window window;
+  window.open(1000, 5000);  // time is up at 6000
+  window.notePasskeyShown();
+  EXPECT(window.passkeyShown());
+  EXPECT(!window.takeHoldNotice(5999));
+  EXPECT(!window.expire(6000));
+  EXPECT(window.isOpen() && window.passkeyShown());
+  EXPECT(!window.acceptsPairing(6000));  // no new code after the deadline
+  EXPECT(window.takeHoldNotice(6000));
+  EXPECT(!window.takeHoldNotice(6500));  // noted once
+  EXPECT(!window.expire(6000 + grace - 1));
+  window.close();  // it paired: the server closes the window
+  EXPECT(!window.isOpen() && !window.expire(7000));
+
+  // It failed, or its client left: the next check closes the window.
+  window.open(1000, 5000);
+  window.notePasskeyShown();
+  EXPECT(!window.expire(6100));
+  window.clearPasskey();
+  EXPECT(window.expire(6120));
+  EXPECT(!window.isOpen() && !window.expire(6140));
+
+  // No result at all: closed once the grace has passed.
+  window.open(1000, 5000);
+  window.notePasskeyShown();
+  EXPECT(!window.expire(6000 + grace - 1));
+  EXPECT(window.expire(6000 + grace));
+  EXPECT(!window.isOpen() && !window.passkeyShown());
+
+  // A failure before the deadline still leaves time for another try.
+  window.open(1000, 5000);
+  window.notePasskeyShown();
+  window.clearPasskey();
+  EXPECT(!window.expire(5999) && window.acceptsPairing(5999));
+  EXPECT(!window.takeHoldNotice(6000));
+  EXPECT(window.expire(6000));
+
+  // Each window is noted once.
+  window.open(10000, 1000);
+  window.notePasskeyShown();
+  EXPECT(window.takeHoldNotice(11000));
+  window.close();
+  window.open(20000, 1000);
+  window.notePasskeyShown();
+  EXPECT(window.takeHoldNotice(21000));
+
+  // millis() wraps during the hold.
+  window.open(UINT32_MAX - 2000U, 1000);
+  window.notePasskeyShown();
+  const uint32_t end = (UINT32_MAX - 1000U) + grace;
+  EXPECT(!window.acceptsPairing(UINT32_MAX - 999U));
+  EXPECT(!window.expire(UINT32_MAX - 999U));
+  EXPECT(!window.expire(500));
+  EXPECT(!window.expire(end - 1));
+  EXPECT(window.expire(end));
 }
 
 void testGracePeriod() {
@@ -256,6 +316,7 @@ int main() {
   testRequestRefusal();
   testPasskeyRange();
   testWindowLifecycle();
+  testWindowHoldsThePairingInProgress();
   testGracePeriod();
   testSecurityNames();
   if (failures != 0) {
