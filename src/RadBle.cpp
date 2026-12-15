@@ -3095,15 +3095,18 @@ int Server::pairingCount() const { return NimBLEDevice::getNumBonds(); }
 
 uint32_t Server::onPassKeyDisplay() {
   const uint32_t code = pairing::passkey([] { return esp_random(); });
+  const uint32_t now = millis();
   bool show;
   {
     const auto critical = ble_npl_hw_enter_critical();
-    show = config_.security == Security::Paired && pairingWindow_.isOpen();
+    show = config_.security == Security::Paired &&
+           pairingWindow_.acceptsPairing(now);
     if (show)
       pairingWindow_.notePasskeyShown();
     ble_npl_hw_exit_critical(critical);
   }
-  // Outside a window no code is shown, so a pairing that asks for one fails.
+  // Outside a window, or once its time is up, no code is shown, so a pairing
+  // that asks for one fails.
   if (!show)
     return code;
 #ifdef RADBLE_LOG_PASSKEY
@@ -3194,11 +3197,17 @@ void Server::servicePairing() {
     return;
   const uint32_t now = millis();
   bool expired;
+  bool held;
   {
     const auto critical = ble_npl_hw_enter_critical();
     expired = pairingWindow_.expire(now);
+    held = pairingWindow_.takeHoldNotice(now);
     ble_npl_hw_exit_critical(critical);
   }
+  // The code on screen stays up until that pairing ends; no other starts.
+  if (held)
+    Serial.println("[RAD BLE] pairing window time is up; finishing the "
+                   "pairing in progress");
   if (expired) {
     applyPairingSecurity();
     Serial.println("[RAD BLE] pairing window timed out");

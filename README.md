@@ -225,7 +225,10 @@ config.pairing = {showPasskey, pairingFinished, windowChanged};
   button or encoder press, or a setup page the user opened with them. Never
   open it from a Bluetooth request such as `input.emit`, which can drive the
   same state machine events as the buttons. The window closes after one
-  successful pairing.
+  successful pairing. If its time runs out while a code is on screen, it stays
+  open for that one pairing until it pairs, fails or its client disconnects
+  (at most 35 seconds more, `PAIRING_FINISH_GRACE_MS`), so the product can
+  show the result; no new code is shown once the time is up.
 - `pairing.showPasskey(code, context)` runs when a client starts pairing
   inside the window. Draw the code zero-padded to six digits until
   `pairingFinished` or `windowChanged(false)`. These callbacks run on the
