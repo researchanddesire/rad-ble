@@ -14,7 +14,7 @@ lib_deps =
 
 A tag can be moved after you pin it; a commit hash cannot.
 
-The library requires Arduino on ESP32, NimBLE-Arduino 2.4.0, and ArduinoJson 7.4 or newer.
+The library requires Arduino on ESP32, NimBLE-Arduino 2.6.0, and ArduinoJson 7.4.3 or newer.
 
 ## Device integration
 

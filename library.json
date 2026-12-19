@@ -19,8 +19,8 @@
   "platforms": "espressif32",
   "headers": ["RadBle.h"],
   "dependencies": {
-    "h2zero/NimBLE-Arduino": "2.4.0",
-    "bblanchon/ArduinoJson": "^7.4.2"
+    "h2zero/NimBLE-Arduino": "2.6.0",
+    "bblanchon/ArduinoJson": "^7.4.3"
   },
   "export": {
     "include": [
