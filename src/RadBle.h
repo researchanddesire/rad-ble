@@ -320,6 +320,7 @@ public:
 
 private:
   struct QueueMessage;
+  struct RefusedMessage;
   struct ControlMessage;
   static void taskEntry(void *parameter);
   void taskLoop();
@@ -329,6 +330,8 @@ private:
   bool deferForLeaseHolder(const QueueMessage &message, size_t &budget);
   void releaseShare(uint16_t connectionHandle, guard::Route route);
   void runTimers();
+  uint32_t idleTimeMs() const;
+  void wakeTask();
   void freeQueues();
   void checkStackHeadroom();
   void dispatch(const QueueMessage &message);
@@ -358,6 +361,8 @@ private:
                   bool publishStatus = true);
   void resetOta(bool restoreSafety);
   void refreshSnapshots();
+  void refreshState(NimBLECharacteristic *characteristic,
+                    const String &deviceValue);
   void publishScheduledStream();
   void expireLease();
   void releaseLeaseOutputs();
@@ -409,6 +414,8 @@ private:
   void *queue_ = nullptr;
   void *overflowQueue_ = nullptr;
   void *controlQueue_ = nullptr;
+  // Given after every post to a queue; the server task sleeps on it.
+  void *wake_ = nullptr;
   uint8_t queueDepth_ = DEFAULT_QUEUE_DEPTH;
   bool begun_ = false;
   // Host-task writers in flight; end() waits for them before freeing queues.
@@ -434,7 +441,7 @@ private:
   response::Frame responseFrame_;
   response::Cache<String, RESPONSE_CACHE_SIZE> responseCache_;
   uint32_t lastRefreshAt_ = 0;
-  uint32_t lastStateHeartbeatAt_ = 0;
+  guard::StateRefresh stateRefresh_;
   uint32_t stateSequence_ = 0;
   String lastDeviceStateSnapshot_;
   String deviceName_;

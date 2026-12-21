@@ -151,6 +151,50 @@ inline size_t redactSecrets(const char *json, size_t length, char *out,
 // ---------------------------------------------------------------------------
 // Request queues
 
+// How long a task may sleep: until `dueAt`, or for `limitMs` when that is
+// sooner. 0 when `dueAt` has passed. Deadlines wrap with millis().
+inline uint32_t sleepUntil(uint32_t now, uint32_t dueAt, uint32_t limitMs) {
+  const int32_t left = static_cast<int32_t>(dueAt - now);
+  if (left <= 0)
+    return 0;
+  return static_cast<uint32_t>(left) < limitMs ? static_cast<uint32_t>(left)
+                                               : limitMs;
+}
+
+inline constexpr uint32_t STATE_HEARTBEAT_MS = 1000;
+
+// Tells two texts apart without keeping the first (32-bit FNV-1a).
+inline uint32_t textHash(const char *text, size_t length) {
+  uint32_t hash = 2166136261U;
+  for (size_t index = 0; index < length; ++index) {
+    hash ^= static_cast<uint8_t>(text[index]);
+    hash *= 16777619U;
+  }
+  return hash;
+}
+
+// When the State value is built and notified again: when what the product
+// reports or whether a lease is held changed, and once per heartbeat.
+class StateRefresh {
+public:
+  bool due(uint32_t now, bool changed, bool leased, uint32_t readHash) {
+    if (built_ && !changed && leased == leased_ && readHash == readHash_ &&
+        static_cast<uint32_t>(now - builtAt_) < STATE_HEARTBEAT_MS)
+      return false;
+    built_ = true;
+    builtAt_ = now;
+    leased_ = leased;
+    readHash_ = readHash;
+    return true;
+  }
+
+private:
+  bool built_ = false;
+  bool leased_ = false;
+  uint32_t builtAt_ = 0;
+  uint32_t readHash_ = 0;
+};
+
 // Where a newly written message goes.
 enum class Route : uint8_t {
   Main,     // dispatched in order
