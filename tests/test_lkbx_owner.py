@@ -177,6 +177,8 @@ class LockboxOwnerProtocolTests(unittest.TestCase):
                              (limits["durationMinMs"], limits["durationMaxMs"]))
         self.assertEqual((offer["breakMax"]["min"], offer["breakMax"]["max"]),
                          (limits["breakMinMs"], limits["breakMaxMs"]))
+        self.assertLessEqual(offer["breakMax"]["min"], offer["breakMax"]["default"])
+        self.assertLessEqual(offer["breakMax"]["default"], offer["breakMax"]["max"])
         self.assertEqual(offer["breakRegularity"]["max"], limits["breakRegularityMaxMs"])
         for field in (OWNER["claim"]["write"]["args"]["name"], offer["lockName"],
                       offer["requestedBy"]):
@@ -186,6 +188,15 @@ class LockboxOwnerProtocolTests(unittest.TestCase):
         self.assertEqual(OWNER["claim"]["write"]["result"]["expiresInMs"],
                          limits["claimTimeoutMs"])
         self.assertEqual(OWNER["challenge"]["result"]["ttlMs"], limits["challengeTtlMs"])
+
+    def test_a_field_has_a_default_or_must_be_there(self):
+        """Otherwise nobody could tell what the box does without it."""
+        for name, action in OWNER["session"]["actions"].items():
+            for field, rule in action["fields"].items():
+                if (name, field) == ("setTime", "emergencyUnlock"):
+                    continue  # without it nothing changes
+                self.assertNotEqual("default" in rule, rule.get("required", False),
+                                    (name, field))
 
     def test_names_match_rad_ble(self):
         self.assertEqual(OWNER["transport"]["manifest"], "rad-ble-v1.json")
