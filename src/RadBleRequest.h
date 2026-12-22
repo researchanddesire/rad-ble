@@ -28,6 +28,54 @@ inline bool fitsRequestQueue(size_t length) {
   return length > 0 && length <= MAX_MESSAGE_BYTES;
 }
 
+// The top-level "id" of a request, without a JSON document: the NimBLE host
+// task reads it from a request the server has no room to keep, so that the
+// "busy" answer names it. 0 when there is none, or it is not an unsigned
+// 32-bit integer. Text that is not JSON gives 0 or any id found in it.
+inline uint32_t requestId(const uint8_t *data, size_t length) {
+  uint32_t id = 0;
+  int depth = 0;
+  size_t at = 0;
+  const auto skipSpace = [&] {
+    while (at < length && (data[at] == ' ' || data[at] == '\t' ||
+                           data[at] == '\r' || data[at] == '\n'))
+      ++at;
+  };
+  while (at < length) {
+    const uint8_t symbol = data[at++];
+    if (symbol == '{' || symbol == '[') {
+      ++depth;
+    } else if (symbol == '}' || symbol == ']') {
+      --depth;
+    } else if (symbol == '"') {
+      const size_t start = at;
+      while (at < length && data[at] != '"')
+        at += data[at] == '\\' ? 2 : 1;
+      if (at >= length)
+        return id;
+      const bool named = depth == 1 && at - start == 2 &&
+                         data[start] == 'i' && data[start + 1] == 'd';
+      ++at;
+      skipSpace();
+      if (!named || at >= length || data[at] != ':')
+        continue;
+      ++at;
+      skipSpace();
+      uint64_t value = 0;
+      const size_t digits = at;
+      while (at < length && data[at] >= '0' && data[at] <= '9' &&
+             value <= UINT32_MAX)
+        value = value * 10 + (data[at++] - '0');
+      skipSpace();
+      const bool whole =
+          at > digits && at < length && (data[at] == ',' || data[at] == '}');
+      // As in a JSON document, the last "id" counts.
+      id = whole && value <= UINT32_MAX ? static_cast<uint32_t>(value) : 0;
+    }
+  }
+  return id;
+}
+
 // Parses `length` bytes (no terminator needed) into `document`, applies the
 // defaults v1 allows, and validates the envelope:
 // - a missing or non-integer `id` becomes `fallbackId`;

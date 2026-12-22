@@ -233,9 +233,43 @@ void testStalledSessions() {
   EXPECT(!stalled.contains(7));
 }
 
+void testSleepUntil() {
+  EXPECT(sleepUntil(1000, 1100, 250) == 100);
+  EXPECT(sleepUntil(1000, 5000, 250) == 250);
+  EXPECT(sleepUntil(1000, 1000, 250) == 0);
+  EXPECT(sleepUntil(1000, 900, 250) == 0);
+  // millis() wraps after 49.7 days.
+  EXPECT(sleepUntil(0xfffffff0U, 0x10U, 250) == 0x20);
+  EXPECT(sleepUntil(0x10U, 0xfffffff0U, 250) == 0);
+}
+
+void testStateRefresh() {
+  StateRefresh state;
+  EXPECT(state.due(5000, false, false, 1));  // never built
+  EXPECT(!state.due(5250, false, false, 1));
+  EXPECT(!state.due(5999, false, false, 1));
+  EXPECT(state.due(6000, false, false, 1));  // heartbeat
+  EXPECT(state.due(6250, true, false, 1));   // the product's state
+  EXPECT(state.due(6500, false, true, 1));   // a lease was taken
+  EXPECT(!state.due(6750, false, true, 1));
+  EXPECT(state.due(7000, false, false, 1));  // and released
+  EXPECT(state.due(7250, false, false, 2));  // what clients read
+  EXPECT(!state.due(8249, false, false, 2));
+  EXPECT(state.due(8250, false, false, 2));  // a second after the last one
+}
+
+void testTextHash() {
+  EXPECT(textHash("", 0) == 2166136261U);
+  EXPECT(textHash("a", 1) == 0xe40c292cU);
+  EXPECT(textHash("ab", 2) != textHash("ba", 2));
+}
+
 }  // namespace
 
 int main() {
+  testSleepUntil();
+  testStateRefresh();
+  testTextHash();
   testDeviceNames();
   testRenameLimiter();
   testReadOnlyAllowlist();
