@@ -72,6 +72,27 @@ void testReadOnlyAllowlist() {
   EXPECT(!operationIsReadOnly(nullptr));
 }
 
+void testRequestsNeedingVerification() {
+  const char *reads[] = {"setting.read", "sensor.read",      "state.read",
+                         "catalog.read", "output.read",      "sensor.readMany",
+                         "wifi.status",  "ota.capabilities",
+                         "device.capabilities"};
+  for (const char *operation : reads)
+    EXPECT(!requestNeedsVerification(operation));
+  // The lease operations are answered by the server itself and still count.
+  const char *changes[] = {"control.acquire", "control.renew",
+                           "control.release", "session.apply",
+                           "setting.write",   "target.set",
+                           "wifi.scan",       "wifi.configure",
+                           "stream.start",    "system.restart",
+                           "ota.begin",       "history.read",
+                           "device.name",     "",
+                           "state.read ",     "device.capabilities2"};
+  for (const char *operation : changes)
+    EXPECT(requestNeedsVerification(operation));
+  EXPECT(requestNeedsVerification(nullptr));
+}
+
 std::string safe(const std::string &text, size_t outSize = 64,
                  size_t maxChars = LOG_FIELD_MAX_CHARS) {
   char out[256];
@@ -118,6 +139,17 @@ void testRedactSecrets() {
   EXPECT(redact(R"({"lease":)") == R"({"lease":)");
   // Cut at the buffer, never past it.
   EXPECT(redact(R"({"lease":123})", 8) == R"({"lease)");
+  // A key a product hands over, wherever it stands and however it ends.
+  EXPECT(redact(R"({"id":4,"result":{"key":"LKBX1.ab","state":"ready"}})") ==
+         R"({"id":4,"result":{"key":"********","state":"ready"}})");
+  EXPECT(redact(R"({"key":"a\"b","lease":12})") ==
+         R"({"key":"****","lease":**})");
+  EXPECT(redact(R"({"key":"cut)") == R"({"key":"***)");
+  EXPECT(redact(R"({"key":"ab\)") == R"({"key":"***)");
+  EXPECT(redact(R"({"key":"","keys":"x","monkey":"y"})") ==
+         R"({"key":"","keys":"x","monkey":"y"})");
+  EXPECT(redact(R"({"key":7})") == R"({"key":7})");
+  EXPECT(redact(R"({"key":"abcdef"})", 11) == R"({"key":"**)");
 }
 
 void testSingleClientQueueUnchanged() {
@@ -273,6 +305,7 @@ int main() {
   testDeviceNames();
   testRenameLimiter();
   testReadOnlyAllowlist();
+  testRequestsNeedingVerification();
   testLogSafe();
   testRedactSecrets();
   testSingleClientQueueUnchanged();

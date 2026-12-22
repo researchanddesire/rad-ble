@@ -107,6 +107,11 @@ struct Result {
   String code;
   String message;
   String resultJson;
+  // The result is for the requesting connection alone (a key the product hands
+  // over once): it is only indicated to it, never left in the readable response
+  // value, and not kept for a repeated request id, which gets
+  // "resource_unavailable" instead.
+  bool confidential = false;
 
   static Result success(const String &resultJson = "{}");
   static Result failure(const char *code, const char *message);
@@ -163,6 +168,28 @@ struct AccessRequest {
 using AuthorizeHandler = Result (*)(const AccessRequest &request,
                                     void *context);
 
+// A request that is not a read, as the client wrote it, before the server acts
+// on it. The pointers are valid only during the call.
+struct RequestMessage {
+  uint16_t connection;
+  uint32_t id;
+  const char *operation;  // as it will run: "state.request" is "target.set"
+  const char *path;       // empty when the request has none
+  // The client wrote id, op and path itself. When false the server filled in
+  // at least one of them (from the characteristic written, or a random id), so
+  // the bytes alone do not say what will run. A signed request needs this.
+  bool spelledOut;
+  // The link is encrypted with a key from passkey pairing.
+  bool paired;
+  const uint8_t *data;    // the exact bytes written, not terminated
+  size_t length;
+};
+// Return Result::success() to let the request go on (the lease, state and
+// authorizeHandler checks still follow), or a failure to refuse it (its code
+// and message go back to the client).
+using RequestVerifyHandler = Result (*)(const RequestMessage &request,
+                                        void *context);
+
 // Pairing callbacks run on the NimBLE host task: keep them short and hand
 // drawing to the product's own UI task.
 // A client started pairing inside the window: show this code, zero-padded to
@@ -211,6 +238,12 @@ struct Callbacks {
   // Optional: consulted before every operation that needs the control lease,
   // the server's own Wi-Fi, device name, restart and OTA operations included.
   AuthorizeHandler authorizeHandler;
+  // Optional: sees the exact bytes of every request that is not a read, for a
+  // product that accepts only signed requests. Runs once per request, before
+  // the lease operations (control.acquire included) and before
+  // authorizeHandler. A repeated id the server still remembers gets the first
+  // answer again and does not come here a second time.
+  RequestVerifyHandler requestVerifyHandler;
 };
 
 // Which releases direct OTA installs. Every image must come with the signed
@@ -380,11 +413,14 @@ private:
   void sendStage(uint16_t handle, uint32_t id, const char *stage,
                  bool ok, response::Text code, response::Text message,
                  response::Text result, response::Text before,
-                 response::Text after);
+                 response::Text after, bool confidential = false);
   void sendSerialized(uint16_t handle, response::Text payload,
-                      bool optional = false);
+                      bool optional = false, bool confidential = false);
   bool hasValidLease(uint16_t connectionHandle, uint32_t token) const;
   bool refuseUnpaired(uint16_t connection, uint32_t id);
+  bool refuseUnverified(const QueueMessage &message, uint32_t id,
+                        const String &operation, JsonDocument &document,
+                        bool spelledOut);
   bool refuseUnauthorized(uint16_t connection, uint32_t id,
                           const String &operation, JsonDocument &document,
                           const String &before);

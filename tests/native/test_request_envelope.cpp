@@ -249,6 +249,32 @@ void testRequestIdOfDamagedText() {
 
 }  // namespace
 
+// What a client signs must be in its message: a value the server filled in is
+// not. `spelledOut` tells a request that carries its own id, op and path.
+void testSpelledOut() {
+  const auto spelledOut = [](const char *text,
+                             const char *defaultOperation = "request",
+                             bool deviceName = false) {
+    JsonDocument document;
+    const RequestCheck check =
+        parse(document, text, defaultOperation, deviceName);
+    return check.ok && check.spelledOut;
+  };
+  EXPECT(spelledOut(
+      R"({"v":1,"id":3,"op":"session.apply","path":"owner.session"})"));
+  EXPECT(spelledOut(R"({"v":1,"id":3,"op":"control.acquire","path":""})"));
+  EXPECT(!spelledOut("{}"));
+  EXPECT(!spelledOut(R"({"v":1,"op":"control.acquire","path":""})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":3,"path":""})", "control.acquire"));
+  EXPECT(!spelledOut(R"({"v":1,"id":3,"op":"control.acquire"})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":3,"op":"control.acquire","path":null})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":3,"op":"control.acquire","path":7})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":"3","op":"control.acquire","path":""})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":-3,"op":"control.acquire","path":""})"));
+  // The device name shorthand fills in the operation and the path.
+  EXPECT(!spelledOut(R"({"name":"Rig"})", "setting.write", true));
+}
+
 int main() {
   testRequestIdMatchesTheDocument();
   testRequestIdOfDamagedText();
@@ -266,6 +292,7 @@ int main() {
   testDeviceNameShorthand();
   testOtaControlShorthand();
   testMaximumSizeRequest();
+  testSpelledOut();
   if (failures != 0) {
     std::fprintf(stderr, "%d request envelope check(s) failed\n", failures);
     return 1;

@@ -20,6 +20,9 @@ struct RequestCheck {
   uint32_t id;          // request id; 0 when the request could not be read
   const char *code;     // error code when !ok
   const char *message;  // error message when !ok
+  // The client wrote an unsigned 32-bit id, an op and a path itself. False when
+  // one was missing or of another type, also when a default below filled it in.
+  bool spelledOut = false;
 };
 
 // A characteristic write fits the server queue (enqueue copies it into a
@@ -98,6 +101,9 @@ inline RequestCheck parseRequestEnvelope(JsonDocument &document,
   if (!document.is<JsonObject>())
     return {false, 0, "invalid_request", "Request must be a JSON object"};
 
+  const bool spelledOut = document["id"].is<uint32_t>() &&
+                          document["op"].is<const char *>() &&
+                          document["path"].is<const char *>();
   if (!document["id"].is<uint32_t>())
     document["id"] = fallbackId;
   if (document["v"].isNull())
@@ -131,8 +137,8 @@ inline RequestCheck parseRequestEnvelope(JsonDocument &document,
                                         : "";
   if (!versionOk || id == 0 || *operation == '\0')
     return {false, id, "invalid_request",
-            "v=1, a non-zero id, and op are required"};
-  return {true, id, nullptr, nullptr};
+            "v=1, a non-zero id, and op are required", spelledOut};
+  return {true, id, nullptr, nullptr, spelledOut};
 }
 
 }  // namespace radble

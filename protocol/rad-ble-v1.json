@@ -103,13 +103,15 @@
     "WIFI_STATUS": "wifi.status"
   },
   "errors": [
-    "aborted", "begin_failed", "busy", "crc_mismatch", "downgrade_refused",
+    "aborted", "begin_failed", "busy", "challenge_expired", "crc_mismatch",
+    "downgrade_refused",
     "hardware_fault", "hardware_unavailable", "image_too_large", "incomplete_image",
     "invalid_args", "invalid_frame", "invalid_offset", "invalid_request",
     "invalid_session", "invalid_state", "invalid_value", "lease_conflict",
     "lease_expired", "lease_released", "lease_required", "network_failed", "not_ready",
-    "ota_not_started", "ota_unavailable", "out_of_memory", "pairing_required",
-    "preflight_failed", "release_mismatch", "resource_unavailable",
+    "ota_not_started", "ota_unavailable", "out_of_memory", "owner_exists",
+    "pairing_required", "preflight_failed", "release_mismatch",
+    "request_replayed", "resource_unavailable",
     "resume_timeout", "sha_failed", "sha_mismatch", "signature_invalid",
     "signature_required", "storage_failed", "unauthorized", "unknown_path",
     "unsupported", "unsupported_partition", "verify_failed", "write_failed"
