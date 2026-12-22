@@ -12,8 +12,8 @@ permissions:
 
 env:
   ARDUINOJSON_PIN: bblanchon/ArduinoJson@7.4.3
-  ESPRESSIF32: espressif32@6.12.0
-  PIOARDUINO: https://github.com/pioarduino/platform-espressif32/releases/download/55.03.311/platform-espressif32.zip
+  ESPRESSIF32: espressif32@6.13.0
+  PIOARDUINO: https://github.com/pioarduino/platform-espressif32/releases/download/55.03.313/platform-espressif32.zip
 
 jobs:
   build:
@@ -49,15 +49,15 @@ jobs:
       - run: pio pkg pack .
       # Build with the platforms and C++ standard the product firmware uses. An unpinned build
       # takes the newest espressif32 (9.x since late November 2026), which has no mbedtls/sha256.h.
-      - name: Build the example (espressif32 6.12.0, as OSSM, LKBX and DTT)
+      - name: Build the example (espressif32 6.13.0, as OSSM, LKBX and DTT)
         run: pio ci examples/MinimalServer --lib . --board esp32dev -O "platform=$ESPRESSIF32" -O "lib_deps=$ARDUINOJSON_PIN" -O "build_unflags=-std=gnu++11" -O "build_flags=-std=gnu++17"
-      - name: Build the direct OTA example (espressif32 6.12.0)
+      - name: Build the direct OTA example (espressif32 6.13.0)
         run: pio ci examples/DirectOtaServer --lib . --board esp32dev -O "platform=$ESPRESSIF32" -O "lib_deps=$ARDUINOJSON_PIN" -O "build_unflags=-std=gnu++11" -O "build_flags=-std=gnu++17"
-      # pioarduino replaces the shared esptool package with one that espressif32 6.12.0 cannot run,
-      # so every espressif32 6.12.0 build comes first.
-      - name: Build the example (pioarduino 55.03.311, as RADR)
+      # pioarduino replaces the shared esptool package with one that espressif32 6.13.0 cannot run,
+      # so every espressif32 6.13.0 build comes first.
+      - name: Build the example (pioarduino 55.03.313, as RADR)
         run: pio ci examples/MinimalServer --lib . --board esp32dev -O "platform=$PIOARDUINO" -O "lib_deps=$ARDUINOJSON_PIN"
-      - name: Build the direct OTA example (pioarduino 55.03.311)
+      - name: Build the direct OTA example (pioarduino 55.03.313)
         run: pio ci examples/DirectOtaServer --lib . --board esp32dev -O "platform=$PIOARDUINO" -O "lib_deps=$ARDUINOJSON_PIN"
       - name: Record checksums
         run: sha256sum RadBLE-*.tar.gz > SHA256SUMS && cat SHA256SUMS
