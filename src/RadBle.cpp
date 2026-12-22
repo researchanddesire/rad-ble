@@ -392,6 +392,14 @@ struct Server::QueueMessage {
   uint8_t data[MAX_MESSAGE_BYTES];
 };
 
+// What the "busy" answer to a request the main queue has no room for needs.
+struct Server::RefusedMessage {
+  uint32_t session;
+  uint32_t requestId;
+  uint16_t connectionHandle;
+  uint8_t kind;
+};
+
 struct Server::ControlMessage {
   uint16_t connectionHandle;
   uint8_t kind;
@@ -400,6 +408,10 @@ struct Server::ControlMessage {
 // Room for a connect and a disconnect from every possible link.
 static constexpr UBaseType_t CONTROL_QUEUE_DEPTH =
     2 * MYNEWT_VAL(BLE_MAX_CONNECTIONS) + 2;
+
+// How often the product's values are read while a client is connected, and the
+// longest the server task sleeps.
+static constexpr uint32_t REFRESH_INTERVAL_MS = 250;
 
 Result Result::success(const String &resultJson) {
   return Result{true, "", "", resultJson};
@@ -492,10 +504,11 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   queueDepth_ =
       config_.queueDepth == 0 ? DEFAULT_QUEUE_DEPTH : config_.queueDepth;
   queue_ = xQueueCreate(queueDepth_, sizeof(QueueMessage));
-  overflowQueue_ = xQueueCreate(queueDepth_, sizeof(QueueMessage));
+  overflowQueue_ = xQueueCreate(queueDepth_, sizeof(RefusedMessage));
   controlQueue_ = xQueueCreate(CONTROL_QUEUE_DEPTH, sizeof(ControlMessage));
+  wake_ = xSemaphoreCreateBinary();
   if (queue_ == nullptr || overflowQueue_ == nullptr ||
-      controlQueue_ == nullptr) {
+      controlQueue_ == nullptr || wake_ == nullptr) {
     freeQueues();
     return false;
   }
@@ -919,6 +932,7 @@ void Server::end() {
   if (taskHandle_ != nullptr &&
       xTaskGetCurrentTaskHandle() == static_cast<TaskHandle_t>(taskHandle_))
     return;
+  wakeTask();
   // A product handler (Wi-Fi scan, display work) can take a few seconds.
   const uint32_t deadline = millis() + 5000U;
   while (taskHandle_ != nullptr && !deadlinePassed(millis(), deadline))
@@ -943,10 +957,11 @@ void Server::freeQueues() {
     vTaskDelay(pdMS_TO_TICKS(1));
   }
   const auto critical = ble_npl_hw_enter_critical();
-  void *queues[] = {queue_, overflowQueue_, controlQueue_};
+  void *queues[] = {queue_, overflowQueue_, controlQueue_, wake_};
   queue_ = nullptr;
   overflowQueue_ = nullptr;
   controlQueue_ = nullptr;
+  wake_ = nullptr;
   queueShares_.reset();
   ble_npl_hw_exit_critical(critical);
   for (void *queue : queues)
@@ -1190,19 +1205,25 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
   ble_npl_hw_exit_critical(critical);
   if (route == guard::Route::Drop)
     return false;
-  const QueueHandle_t target =
-      route == guard::Route::Main ? mainQueue : overflowQueue;
 
-  QueueMessage message{};
-  message.session = responseSession(connectionHandle, true);
+  const uint32_t session = responseSession(connectionHandle, true);
   bool queued = false;
-  if (message.session) {
+  if (session && route == guard::Route::Main) {
+    QueueMessage message{};
+    message.session = session;
     message.kind = kind;
     message.connectionHandle = connectionHandle;
     message.length = static_cast<uint16_t>(length);
     memcpy(message.data, data, length);
-    queued = xQueueSend(target, &message, 0) == pdTRUE;
+    queued = xQueueSend(mainQueue, &message, 0) == pdTRUE;
+  } else if (session) {
+    const RefusedMessage message{
+        session, kind == QUEUE_OTA_DATA ? 0U : requestId(data, length),
+        connectionHandle, kind};
+    queued = xQueueSend(overflowQueue, &message, 0) == pdTRUE;
   }
+  if (queued)
+    wakeTask();
   critical = ble_npl_hw_enter_critical();
   if (!queued)
     queueShares_.release(connectionHandle, route);
@@ -1229,10 +1250,17 @@ bool Server::postControl(uint16_t connectionHandle, uint8_t kind) {
   const ControlMessage message{connectionHandle, kind};
   const bool queued =
       xQueueSend(static_cast<QueueHandle_t>(target), &message, 0) == pdTRUE;
+  if (queued)
+    wakeTask();
   critical = ble_npl_hw_enter_critical();
   --enqueueInFlight_;
   ble_npl_hw_exit_critical(critical);
   return queued;
+}
+
+void Server::wakeTask() {
+  if (wake_ != nullptr)
+    xSemaphoreGive(static_cast<SemaphoreHandle_t>(wake_));
 }
 
 void Server::taskEntry(void *parameter) {
@@ -1263,16 +1291,17 @@ void Server::taskLoop() {
       // lease TTL.
       runTimers();
     }
+    RefusedMessage refused{};
     while (running_ &&
-           xQueueReceive(static_cast<QueueHandle_t>(overflowQueue_), &message,
+           xQueueReceive(static_cast<QueueHandle_t>(overflowQueue_), &refused,
                          0) == pdTRUE) {
-      releaseShare(message.connectionHandle, guard::Route::Overflow);
+      releaseShare(refused.connectionHandle, guard::Route::Overflow);
       processControl();
       handled = true;
-      if (message.session != responseSession(message.connectionHandle))
+      if (refused.session != responseSession(refused.connectionHandle))
         continue;
-      currentResponseSession_ = message.session;
-      if (message.kind == QUEUE_OTA_DATA) {
+      currentResponseSession_ = refused.session;
+      if (refused.kind == QUEUE_OTA_DATA) {
         publishOtaStatus(
             R"({"stage":"failed","ok":false,"code":"busy","message":"BLE command queue is saturated"})");
         runTimers();
@@ -1280,24 +1309,25 @@ void Server::taskLoop() {
       }
       // Writes to these characteristics also leave the client's bytes as the
       // readable value; put the device's own value back.
-      if (message.kind == QUEUE_DEVICE_NAME)
+      if (refused.kind == QUEUE_DEVICE_NAME)
         refreshDeviceNameCharacteristics(false);
-      else if (message.kind == QUEUE_OTA_CONTROL)
+      else if (refused.kind == QUEUE_OTA_CONTROL)
         restoreReadableValue(QUEUE_OTA_CONTROL, otaControlCharacteristic_);
-      JsonDocument document;
-      uint32_t id = 0;
-      if (deserializeJson(document, message.data, message.length) ==
-          DeserializationError::Ok)
-        id = document["id"] | 0U;
-      if (!replayResponse(message.connectionHandle, id))
-        sendStage(message.connectionHandle, id, "failed", false, "busy",
-                  "BLE command queue is saturated", "{}", "", "");
+      if (!replayResponse(refused.connectionHandle, refused.requestId))
+        sendStage(refused.connectionHandle, refused.requestId, "failed", false,
+                  "busy", "BLE command queue is saturated", "{}", "", "");
       runTimers();
     }
     if (handled)
       checkStackHeadroom();
     runTimers();
-    vTaskDelay(handled ? 1 : pdMS_TO_TICKS(20));
+    // After work, one tick for the tasks below this one; then sleep until the
+    // next message or timer.
+    if (handled)
+      vTaskDelay(1);
+    else
+      xSemaphoreTake(static_cast<SemaphoreHandle_t>(wake_),
+                     pdMS_TO_TICKS(idleTimeMs()));
   }
   processControl();
   taskHandle_ = nullptr;
@@ -1317,9 +1347,25 @@ void Server::runTimers() {
   // nobody connected only allocated and freed memory (about 44 KB a second
   // on the OSSM). processControl refreshes them when a client connects.
   if ((server_ == nullptr || server_->getConnectedCount() > 0) &&
-      millis() - lastRefreshAt_ >= 250)
+      millis() - lastRefreshAt_ >= REFRESH_INTERVAL_MS)
     refreshSnapshots();
   publishScheduledStream();
+}
+
+// Until the next timer of runTimers() that has to be on time. The others (the
+// pairing window, the pairing and OTA resume deadlines) count in seconds and
+// are looked at once per REFRESH_INTERVAL_MS.
+uint32_t Server::idleTimeMs() const {
+  const uint32_t now = millis();
+  uint32_t idle = REFRESH_INTERVAL_MS;
+  if (server_ == nullptr || server_->getConnectedCount() > 0)
+    idle = guard::sleepUntil(now, lastRefreshAt_ + REFRESH_INTERVAL_MS, idle);
+  if (leaseOwner_ != 0xffff)
+    idle = guard::sleepUntil(now, leaseExpiresAt_, idle);
+  if (streamActive_ && streamRateHz_ != 0)
+    idle = guard::sleepUntil(now, nextStreamAt_, idle);
+  // A deadline passed while runTimers() ran: come back on the next tick.
+  return max<uint32_t>(idle, portTICK_PERIOD_MS);
 }
 
 // With more than one client connected, the lease holder's queued messages go
@@ -2671,66 +2717,20 @@ void Server::refreshSnapshots() {
         static_cast<Surface>(index), config_.context);
     if (deviceValue.isEmpty())
       continue;
-    String value = deviceValue;
-    bool forceNotify = false;
     if (index == static_cast<size_t>(Surface::State)) {
-      const bool changed = deviceValue != lastDeviceStateSnapshot_;
-      if (changed) {
-        String previousState;
-        String nextState;
-        JsonDocument previous;
-        JsonDocument next;
-        if (!deserializeJson(previous, lastDeviceStateSnapshot_))
-          previousState = previous["state"] | "";
-        if (!deserializeJson(next, deviceValue))
-          nextState = next["state"] | "";
-        ++stateSequence_;
-        lastDeviceStateSnapshot_ = deviceValue;
-        if (!previousState.isEmpty() && previousState != nextState) {
-          JsonDocument event;
-          event["event"] = "state.changed";
-          event["stateBefore"] = previousState;
-          event["stateAfter"] = nextState;
-          event["sequence"] = stateSequence_;
-          String eventPayload;
-          serializeJson(event, eventPayload);
-          publishEvent(eventPayload);
-        }
-      }
-      value = stateSnapshotJson(deviceValue);
-      forceNotify = changed || millis() - lastStateHeartbeatAt_ >= 1000U;
-      if (forceNotify)
-        lastStateHeartbeatAt_ = millis();
-    }
-    if (value.length() > MAX_MESSAGE_BYTES)
+      refreshState(characteristic, deviceValue);
       continue;
-    const bool separateRead = index == static_cast<size_t>(Surface::State) &&
-                              config_.callbacks.readSnapshotHandler != nullptr;
-    String readValue;
-    if (separateRead) {
-      const String snapshot = config_.callbacks.readSnapshotHandler(
-          Surface::State, config_.context);
-      if (snapshot.isEmpty())
-        continue;
-      readValue = stateSnapshotJson(snapshot);
-      if (readValue.length() > MAX_MESSAGE_BYTES)
-        continue;
     }
-    const String &storedValue = separateRead ? readValue : value;
+    if (deviceValue.length() > MAX_MESSAGE_BYTES)
+      continue;
     const auto previous = characteristic->getValue();
-    const bool changed =
-        previous.size() != storedValue.length() ||
-        memcmp(previous.data(), storedValue.c_str(), storedValue.length()) != 0;
-    if (!changed && !forceNotify)
+    if (previous.size() == deviceValue.length() &&
+        memcmp(previous.data(), deviceValue.c_str(), deviceValue.length()) == 0)
       continue;
-    characteristic->setValue(storedValue.c_str());
+    characteristic->setValue(deviceValue.c_str());
     if (server_ != nullptr && server_->getConnectedCount() > 0 &&
-        characteristic->getHandle() != 0) {
-      if (separateRead)
-        publishStateNotification(value);
-      else
-        characteristic->notify();
-    }
+        characteristic->getHandle() != 0)
+      characteristic->notify();
 
     if (index == static_cast<size_t>(Surface::Power) &&
         batteryCharacteristic_ != nullptr) {
@@ -2753,6 +2753,68 @@ void Server::refreshSnapshots() {
       }
     }
   }
+}
+
+// The value clients read and the notification carry a clock and the time left
+// on the lease, so they differ every time they are built. They are built when
+// the product's state or the lease changed, and once per heartbeat.
+void Server::refreshState(NimBLECharacteristic *characteristic,
+                          const String &deviceValue) {
+  const bool changed = deviceValue != lastDeviceStateSnapshot_;
+  if (changed) {
+    String previousState;
+    String nextState;
+    JsonDocument previous;
+    JsonDocument next;
+    if (!deserializeJson(previous, lastDeviceStateSnapshot_))
+      previousState = previous["state"] | "";
+    if (!deserializeJson(next, deviceValue))
+      nextState = next["state"] | "";
+    ++stateSequence_;
+    lastDeviceStateSnapshot_ = deviceValue;
+    if (!previousState.isEmpty() && previousState != nextState) {
+      JsonDocument event;
+      event["event"] = "state.changed";
+      event["stateBefore"] = previousState;
+      event["stateAfter"] = nextState;
+      event["sequence"] = stateSequence_;
+      String eventPayload;
+      serializeJson(event, eventPayload);
+      publishEvent(eventPayload);
+    }
+  }
+
+  const bool separateRead = config_.callbacks.readSnapshotHandler != nullptr;
+  String readState;
+  if (separateRead) {
+    readState = config_.callbacks.readSnapshotHandler(Surface::State,
+                                                      config_.context);
+    if (readState.isEmpty())
+      return;
+  }
+  const uint32_t readHash =
+      guard::textHash(readState.c_str(), readState.length());
+  const bool leased =
+      leaseOwner_ != 0xffff && !deadlinePassed(millis(), leaseExpiresAt_);
+  if (!stateRefresh_.due(millis(), changed, leased, readHash))
+    return;
+
+  const String value = stateSnapshotJson(deviceValue);
+  if (value.length() > MAX_MESSAGE_BYTES)
+    return;
+  if (separateRead) {
+    readState = stateSnapshotJson(readState);
+    if (readState.length() > MAX_MESSAGE_BYTES)
+      return;
+  }
+  characteristic->setValue(separateRead ? readState.c_str() : value.c_str());
+  if (server_ == nullptr || server_->getConnectedCount() == 0 ||
+      characteristic->getHandle() == 0)
+    return;
+  if (separateRead)
+    publishStateNotification(value);
+  else
+    characteristic->notify();
 }
 
 void Server::publishScheduledStream() {
@@ -2837,7 +2899,7 @@ String Server::protocolInfoJson(bool compact) const {
     // Protocol Info guarantees the complete document fits in one ATT value.
     document["maxMtu"] = 512;
     document["maxMessageBytes"] = MAX_MESSAGE_BYTES;
-    document["stateHeartbeatMs"] = 1000;
+    document["stateHeartbeatMs"] = guard::STATE_HEARTBEAT_MS;
     document["essentialState"] = "2010";
     document["otaResumeTtlMs"] = 60000;
     document["streamHeaderBytes"] = STREAM_HEADER_BYTES;

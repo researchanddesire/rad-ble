@@ -11,6 +11,7 @@
 using radble::fitsRequestQueue;
 using radble::MAX_MESSAGE_BYTES;
 using radble::parseRequestEnvelope;
+using radble::requestId;
 using radble::RequestCheck;
 
 namespace {
@@ -185,9 +186,72 @@ void testMaximumSizeRequest() {
   EXPECT(parse(document, text).ok);
 }
 
+uint32_t idOf(const std::string &text) {
+  // A copy of exactly this length, so that a read past it is reported.
+  const std::vector<uint8_t> bytes(text.begin(), text.end());
+  return requestId(bytes.data(), bytes.size());
+}
+
+// What a JSON document gives for the same bytes.
+uint32_t parsedId(const std::string &text) {
+  JsonDocument document;
+  if (deserializeJson(document, text) != DeserializationError::Ok) return 0;
+  return document["id"] | 0U;
+}
+
+void testRequestIdMatchesTheDocument() {
+  const char *requests[] = {
+      R"({"v":1,"id":42,"op":"target.set","path":"target.menu"})",
+      R"({"op":"input.emit","args":{"id":7,"name":"id"},"id":4294967295})",
+      R"({ "id" : 9 })",
+      "{\n\t\"id\":\r\n 10 \n}",
+      R"({"path":"a\"id\":5","id":6})",
+      R"({"path":"back\\","id":8})",
+      R"({"list":[{"id":3},"id",4],"id":11})",
+      R"({"args":{"id":12}})",
+      R"({"id":1,"id":2})",
+      R"({"id":1,"id":"x"})",
+      R"({"idx":13,"xid":14})",
+      R"({"id":"15"})",
+      R"({"id":-1})",
+      R"({"id":4294967296})",
+      R"({"id":99999999999999999999999999})",
+      R"({"id":1.5})",
+      R"({"id":true})",
+      R"({"id":null})",
+      R"({"id":[16]})",
+      R"({"id":{"id":17}})",
+      R"({"name":"id"})",
+      R"(["id",18])",
+      "{}",
+      "5",
+  };
+  for (const char *request : requests) {
+    if (idOf(request) != parsedId(request))
+      std::fprintf(stderr, "%s: %u, the document has %u\n", request,
+                   static_cast<unsigned>(idOf(request)),
+                   static_cast<unsigned>(parsedId(request)));
+    EXPECT(idOf(request) == parsedId(request));
+  }
+}
+
+void testRequestIdOfDamagedText() {
+  const std::string request = R"({"path":"a\\b","id":4242,"op":"x"})";
+  for (size_t length = 0; length <= request.size(); ++length) {
+    const uint32_t id = idOf(request.substr(0, length));
+    EXPECT(id == 0 || id == 4242);
+  }
+  EXPECT(idOf("\"") == 0);
+  EXPECT(idOf("\"\\") == 0);
+  EXPECT(idOf("{\"id\":") == 0);
+  EXPECT(requestId(nullptr, 0) == 0);
+}
+
 }  // namespace
 
 int main() {
+  testRequestIdMatchesTheDocument();
+  testRequestIdOfDamagedText();
   testValidRequest();
   testDefaults();
   testNonIntegerIdUsesFallback();

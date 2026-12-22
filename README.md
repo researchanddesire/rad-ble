@@ -80,7 +80,9 @@ Products sharing State with a legacy read contract may set the optional
 `callbacks.readSnapshotHandler`. It is called only for `Surface::State`; its
 full JSON receives the usual state metadata and is stored for GATT reads.
 `snapshotHandler` continues to supply compact notifications and `state.read`
-responses. Forward the State characteristic's `onSubscribe` callback to
+responses. Both handlers are called every 250 ms while a client is connected;
+the State value is stored and notified when the state or the lease changed,
+and once a second otherwise (`stateHeartbeatMs`). Forward the State characteristic's `onSubscribe` callback to
 `server.onStateSubscribe(connectionHandle, subValue)` and all disconnects to
 `server.onDisconnect(connectionHandle)`. Use `server.publishStateNotification`
 for additional State notifications: it sends only to subscribed connections and
@@ -95,9 +97,10 @@ Wi-Fi work inline should either hand that work to its own task or raise the
 stack. The task logs `[RAD BLE] warning: server task stack headroom N of M
 bytes` once per new low below 1536 bytes, so near-overflows show up in logs.
 
-Each of the two request queues holds `Config::queueDepth` messages (default
-16, about 520 bytes each). With one client connected they are first come,
-first served. With several, a client that does not hold the control lease may
+The request queue holds `Config::queueDepth` messages (default 16, about 520
+bytes each). A request it has no room for is answered `busy`; a second queue
+of the same depth keeps what that answer needs (12 bytes each). With one
+client connected both are first come, first served. With several, a client that does not hold the control lease may
 fill at most half of each queue, the lease holder keeps the last free slot,
 and the lease holder's queued requests are handled before other clients'.
 Lease expiry is checked after every request, and a client that stops
