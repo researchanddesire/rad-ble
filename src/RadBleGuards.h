@@ -191,6 +191,23 @@ inline uint32_t sleepUntil(uint32_t now, uint32_t dueAt, uint32_t limitMs) {
                                                : limitMs;
 }
 
+// How long the server task sleeps at most when nothing wakes it before. A
+// connected client, an open pairing window and an unfinished update have
+// deadlines, which are looked at once per TIMER_INTERVAL_MS. With none of them
+// nothing is due: a request, a connection and a new pairing window wake the
+// task themselves. A battery-powered product that sleeps until its next
+// advertisement is then not woken four times a second for nothing.
+inline constexpr uint32_t TIMER_INTERVAL_MS = 250;
+inline constexpr uint32_t QUIET_INTERVAL_MS = 10000;
+
+inline constexpr uint32_t longestSleepMs(bool clientConnected,
+                                         bool pairingWindowOpen,
+                                         bool updateUnfinished) {
+  return clientConnected || pairingWindowOpen || updateUnfinished
+             ? TIMER_INTERVAL_MS
+             : QUIET_INTERVAL_MS;
+}
+
 inline constexpr uint32_t STATE_HEARTBEAT_MS = 1000;
 
 // Tells two texts apart without keeping the first (32-bit FNV-1a).

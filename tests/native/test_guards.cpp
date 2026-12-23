@@ -275,6 +275,16 @@ void testSleepUntil() {
   EXPECT(sleepUntil(0x10U, 0xfffffff0U, 250) == 0);
 }
 
+// With nobody connected and nothing pending the server task sleeps on.
+void testLongestSleep() {
+  EXPECT(longestSleepMs(false, false, false) == QUIET_INTERVAL_MS);
+  EXPECT(longestSleepMs(true, false, false) == TIMER_INTERVAL_MS);
+  EXPECT(longestSleepMs(false, true, false) == TIMER_INTERVAL_MS);
+  EXPECT(longestSleepMs(false, false, true) == TIMER_INTERVAL_MS);
+  EXPECT(longestSleepMs(true, true, true) == TIMER_INTERVAL_MS);
+  EXPECT(TIMER_INTERVAL_MS < QUIET_INTERVAL_MS);
+}
+
 void testStateRefresh() {
   StateRefresh state;
   EXPECT(state.due(5000, false, false, 1));  // never built
@@ -300,6 +310,7 @@ void testTextHash() {
 
 int main() {
   testSleepUntil();
+  testLongestSleep();
   testStateRefresh();
   testTextHash();
   testDeviceNames();
