@@ -420,9 +420,8 @@ struct Server::ControlMessage {
 static constexpr UBaseType_t CONTROL_QUEUE_DEPTH =
     2 * MYNEWT_VAL(BLE_MAX_CONNECTIONS) + 2;
 
-// How often the product's values are read while a client is connected, and the
-// longest the server task sleeps.
-static constexpr uint32_t REFRESH_INTERVAL_MS = 250;
+// How often the product's values are read while a client is connected.
+static constexpr uint32_t REFRESH_INTERVAL_MS = guard::TIMER_INTERVAL_MS;
 
 Result Result::success(const String &resultJson) {
   return Result{true, "", "", resultJson};
@@ -1274,6 +1273,22 @@ void Server::wakeTask() {
     xSemaphoreGive(static_cast<SemaphoreHandle_t>(wake_));
 }
 
+// From any task, for a deadline set outside the server task: it may be asleep
+// for longer than that (idleTimeMs).
+void Server::timersChanged() {
+  auto critical = ble_npl_hw_enter_critical();
+  const bool accepting = accepting_;
+  if (accepting)
+    ++enqueueInFlight_;
+  ble_npl_hw_exit_critical(critical);
+  if (!accepting)
+    return;
+  wakeTask();
+  critical = ble_npl_hw_enter_critical();
+  --enqueueInFlight_;
+  ble_npl_hw_exit_critical(critical);
+}
+
 void Server::taskEntry(void *parameter) {
   static_cast<Server *>(parameter)->taskLoop();
 }
@@ -1365,11 +1380,14 @@ void Server::runTimers() {
 
 // Until the next timer of runTimers() that has to be on time. The others (the
 // pairing window, the pairing and OTA resume deadlines) count in seconds and
-// are looked at once per REFRESH_INTERVAL_MS.
+// are looked at once per TIMER_INTERVAL_MS while one of them can run.
 uint32_t Server::idleTimeMs() const {
   const uint32_t now = millis();
-  uint32_t idle = REFRESH_INTERVAL_MS;
-  if (server_ == nullptr || server_->getConnectedCount() > 0)
+  const bool connected =
+      server_ == nullptr || server_->getConnectedCount() > 0;
+  uint32_t idle = guard::longestSleepMs(connected, pairingWindow_.isOpen(),
+                                        otaActive_);
+  if (connected)
     idle = guard::sleepUntil(now, lastRefreshAt_ + REFRESH_INTERVAL_MS, idle);
   if (leaseOwner_ != 0xffff)
     idle = guard::sleepUntil(now, leaseExpiresAt_, idle);
@@ -3123,6 +3141,7 @@ bool Server::openPairingWindow(uint32_t durationMs) {
     pairingWindow_.open(millis(), duration);
     ble_npl_hw_exit_critical(critical);
   }
+  timersChanged();
   applyPairingSecurity();
   Serial.printf("[RAD BLE] pairing window open for %lu s (pairings=%d)\n",
                 static_cast<unsigned long>(duration / 1000U), pairingCount());

@@ -367,6 +367,7 @@ private:
   void runTimers();
   uint32_t idleTimeMs() const;
   void wakeTask();
+  void timersChanged();
   void freeQueues();
   void checkStackHeadroom();
   void dispatch(const QueueMessage &message);
