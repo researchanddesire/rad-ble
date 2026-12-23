@@ -17,6 +17,7 @@
     "signatureBytes": 32,
     "signatureTailBytes": 53,
     "claimTimeoutMs": 60000,
+    "claimPauseMs": 60000,
     "challengeTtlMs": 120000,
     "nameMaxBytes": 32,
     "sessionIdMaxChars": 36,
@@ -144,7 +145,7 @@
         "open": "The box has no owner and asks nothing.",
         "waiting": "The question is on the screen.",
         "ready": "Someone pressed the button. The first read on the connection that asked carries key; no other read ever does. Store it, then send a signed owner.confirm within challengeTtlMs.",
-        "refused": "Someone refused.",
+        "refused": "Someone refused. The box takes no other claim, from any phone, for claimPauseMs.",
         "expired": "Nobody answered in claimTimeoutMs, or owner.confirm did not come in time.",
         "owned": "The box has an owner."
       }
@@ -368,7 +369,7 @@
     "request_replayed": "The id is not higher than the last one accepted under this challenge.",
     "invalid_request": "A signed request leaves out id, op or path, or is not one object in standard JSON with nothing after it.",
     "owner_exists": "owner.claim on a box that has an owner.",
-    "busy": "The box holds a session that is not the owner's, or is occupied for a moment.",
+    "busy": "The box holds a session that is not the owner's, or is occupied for a moment. For owner.claim also: another phone's question is on the screen, or someone has just refused.",
     "invalid_state": "Not possible now: no such session, a claim or release on a locked box, a new offer during the owner's own session or the emergency lockout, a read of owner.challenge or owner.status on a box without an owner.",
     "invalid_value": "A field is missing, unknown, of another type or out of range.",
     "lease_required": "session.apply or setting.write without a valid lease.",
