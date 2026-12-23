@@ -45,6 +45,7 @@ class ManifestTests(unittest.TestCase):
         operations = list(self.data["operations"].values())
         self.assertEqual(len(operations), len(set(operations)))
         self.assertEqual(len(self.data["errors"]), len(set(self.data["errors"])))
+        self.assertEqual(self.data["errors"], sorted(self.data["errors"]))
 
 
 if __name__ == "__main__":

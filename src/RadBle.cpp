@@ -336,6 +336,17 @@ __attribute__((noinline)) void logRequest(uint16_t connection, uint32_t id,
                 pathLog);
 }
 
+// A request the product's handlers refused. `code` is the product's own.
+__attribute__((noinline)) void logRefusal(uint16_t connection,
+                                          const String &operation,
+                                          const String &code) {
+  char operationLog[guard::LOG_FIELD_MAX_CHARS + 1];
+  guard::logSafe(operation.c_str(), operation.length(), operationLog,
+                 sizeof(operationLog));
+  Serial.printf("[RAD BLE] refused conn=%u op=%s code=%s\n", connection,
+                operationLog, code.c_str());
+}
+
 #ifdef RADBLE_VERBOSE_LOG
 constexpr bool VERBOSE_LOG = true;
 #else
@@ -1497,6 +1508,8 @@ void Server::dispatchRequest(const QueueMessage &message) {
   logRequest(message.connectionHandle, id, operation, document["path"] | "");
   Serial.printf("[RAD BLE] receipt id=%lu\n", static_cast<unsigned long>(id));
 
+  if (refuseUnverified(message, id, operation, document, check.spelledOut))
+    return;
   if (handleBuiltInRequest(message.connectionHandle, id, operation, document))
     return;
   dispatchToHandlers(message.connectionHandle, id, operation, document);
@@ -1696,6 +1709,7 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
     JsonDocument combined;
     JsonArray values = combined["values"].to<JsonArray>();
     bool allOk = true;
+    bool confidential = false;
     for (JsonVariantConst entry : paths) {
       if (!entry.is<const char *>()) {
         allOk = false;
@@ -1709,6 +1723,7 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
       child["args"].to<JsonObject>();
       const Result item = config_.callbacks.commandHandler(
           child.as<JsonObjectConst>(), config_.context);
+      confidential |= item.confidential;
       JsonObject output = values.add<JsonObject>();
       output["path"] = entry.as<const char *>();
       output["ok"] = item.ok;
@@ -1726,7 +1741,7 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
     sendStage(connection, id, allOk ? "completed" : "failed",
               allOk, allOk ? "" : "unknown_path",
               allOk ? "" : "One or more sensor paths failed", result,
-              currentStateName(), currentStateName());
+              currentStateName(), currentStateName(), confidential);
     return true;
   }
 
@@ -1802,7 +1817,7 @@ Server::dispatchToHandlers(uint16_t connection, uint32_t id,
   const String after = currentStateName();
   sendStage(connection, id, result.ok ? "completed" : "failed",
             result.ok, result.code, result.message,
-            result.resultJson, before, after);
+            result.resultJson, before, after, result.confidential);
 }
 
 // OTA, Wi-Fi, restart and device-name operations the server implements.
@@ -2989,16 +3004,18 @@ bool Server::replayResponse(uint16_t handle, uint32_t id) {
 void Server::sendStage(uint16_t handle, uint32_t id, const char *stage, bool ok,
                        response::Text code, response::Text message,
                        response::Text result, response::Text before,
-                       response::Text after) {
+                       response::Text after, bool confidential) {
   const char *wireError = response::encode(
       responseFrame_, {id, stage, ok, code, message, result, before, after});
   // "accepted" is informational; under back-pressure it gives way first.
-  sendSerialized(handle, responseFrame_.bytes, strcmp(stage, "accepted") == 0);
+  sendSerialized(handle, responseFrame_.bytes, strcmp(stage, "accepted") == 0,
+                 confidential);
   if (strcmp(stage, "completed") == 0 || strcmp(stage, "failed") == 0) {
     // No other request is dispatched by this task during indication retries.
     // Give the transport its first chance at memory before retaining a copy.
     if (id && !responseCache_.lookup(currentResponseSession_, id))
-      responseCache_.remember(currentResponseSession_, id, responseFrame_);
+      responseCache_.remember(currentResponseSession_, id, responseFrame_,
+                              !confidential);
     const char *wireCode = wireError ? wireError : code.data;
     if (!wireCode || !wireCode[0])
       wireCode = ok ? "ok" : "";
@@ -3009,8 +3026,9 @@ void Server::sendStage(uint16_t handle, uint32_t id, const char *stage, bool ok,
 }
 
 #ifdef RADBLE_VERBOSE_LOG
-// Full responses only in verbose builds, with lease tokens and resume keys
-// masked: serial logs end up in pull requests and support cases.
+// Full responses only in verbose builds, with lease tokens, resume keys and
+// keys a product hands over masked: serial logs end up in pull requests and
+// support cases.
 __attribute__((noinline)) static void logResponse(response::Text payload) {
   char redacted[MAX_MESSAGE_BYTES + 1];
   guard::redactSecrets(payload.data, payload.size, redacted, sizeof(redacted));
@@ -3019,12 +3037,18 @@ __attribute__((noinline)) static void logResponse(response::Text payload) {
 #endif
 
 void Server::sendSerialized(uint16_t connectionHandle, response::Text payload,
-                            bool optional) {
+                            bool optional, bool confidential) {
   if (!responseCharacteristic_ || responseSession(connectionHandle) != currentResponseSession_)
     return;
   const auto *bytes = reinterpret_cast<const uint8_t *>(payload.data);
-  responseCharacteristic_->setValue(bytes, payload.size);
-  responseValueConnection_ = connectionHandle;
+  // Every paired client can read the response value; a confidential response
+  // goes out as an indication to its own connection only.
+  if (confidential) {
+    resetResponseValue();
+  } else {
+    responseCharacteristic_->setValue(bytes, payload.size);
+    responseValueConnection_ = connectionHandle;
+  }
   // NimBLE permits only one outstanding indication per connection. A
   // mutation can emit accepted and completed back-to-back, and independent
   // clients may pipeline requests, so wait briefly for the preceding
@@ -3317,6 +3341,35 @@ bool Server::refuseUnpaired(uint16_t connection, uint32_t id) {
   return true;
 }
 
+// The product's requestVerifyHandler on every request that is not a read, out
+// of line so its temporaries are not on the frame that runs the request.
+__attribute__((noinline)) bool
+Server::refuseUnverified(const QueueMessage &message, uint32_t id,
+                         const String &operation, JsonDocument &document,
+                         bool spelledOut) {
+  if (config_.callbacks.requestVerifyHandler == nullptr ||
+      !guard::requestNeedsVerification(operation.c_str()))
+    return false;
+  const uint16_t connection = message.connectionHandle;
+  const RequestMessage request{connection,
+                               id,
+                               operation.c_str(),
+                               document["path"] | "",
+                               spelledOut,
+                               connectionPaired(connection),
+                               message.data,
+                               message.length};
+  const Result verdict =
+      config_.callbacks.requestVerifyHandler(request, config_.context);
+  if (verdict.ok)
+    return false;
+  logRefusal(connection, operation, verdict.code);
+  sendStage(connection, id, "failed", false,
+            verdict.code.isEmpty() ? "unauthorized" : verdict.code,
+            verdict.message, "{}", "", "");
+  return true;
+}
+
 // The product's authorizeHandler, out of line so its Result is not on the
 // frame that runs the product's command handler.
 __attribute__((noinline)) bool
@@ -3333,8 +3386,7 @@ Server::refuseUnauthorized(uint16_t connection, uint32_t id,
       config_.callbacks.authorizeHandler(request, config_.context);
   if (verdict.ok)
     return false;
-  Serial.printf("[RAD BLE] refused conn=%u op=%s code=%s\n", connection,
-                operation.c_str(), verdict.code.c_str());
+  logRefusal(connection, operation, verdict.code);
   sendStage(connection, id, "failed", false,
             verdict.code.isEmpty() ? "unauthorized" : verdict.code,
             verdict.message, "{}", before, before);

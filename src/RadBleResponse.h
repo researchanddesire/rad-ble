@@ -79,14 +79,18 @@ public:
         return &entry.payload;
     return nullptr;
   }
-  void remember(uint32_t session, uint32_t id, const Frame &frame) {
+  // Without `keepPayload` only the id is kept: the response was for one
+  // delivery, and a duplicate gets the same failure as a copy that could not
+  // allocate.
+  void remember(uint32_t session, uint32_t id, const Frame &frame,
+                bool keepPayload = true) {
     auto &entry = entries_[next_];
     entry.session = session;
     entry.id = id;
     entry.payload.clear();
     // Retain the key even when the optional copy cannot allocate. A duplicate
     // can then receive a correlated failure without repeating a mutation.
-    if (!entry.payload.concat(frame.bytes, frame.size))
+    if (keepPayload && !entry.payload.concat(frame.bytes, frame.size))
       entry.payload.clear();
     next_ = (next_ + 1) % Count;
   }

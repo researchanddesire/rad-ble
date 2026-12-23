@@ -249,6 +249,58 @@ void testRequestIdOfDamagedText() {
 
 }  // namespace
 
+// What a client signs must be in its message: a value the server filled in is
+// not. `spelledOut` tells a request that carries its own id, op and path.
+void testSpelledOut() {
+  const auto spelledOut = [](const char *text,
+                             const char *defaultOperation = "request",
+                             bool deviceName = false) {
+    JsonDocument document;
+    const RequestCheck check =
+        parse(document, text, defaultOperation, deviceName);
+    return check.ok && check.spelledOut;
+  };
+  EXPECT(spelledOut(
+      R"({"v":1,"id":3,"op":"session.apply","path":"owner.session"})"));
+  EXPECT(spelledOut(R"({"v":1,"id":3,"op":"control.acquire","path":""})"));
+  EXPECT(!spelledOut("{}"));
+  EXPECT(!spelledOut(R"({"v":1,"op":"control.acquire","path":""})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":3,"path":""})", "control.acquire"));
+  EXPECT(!spelledOut(R"({"v":1,"id":3,"op":"control.acquire"})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":3,"op":"control.acquire","path":null})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":3,"op":"control.acquire","path":7})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":"3","op":"control.acquire","path":""})"));
+  EXPECT(!spelledOut(R"({"v":1,"id":-3,"op":"control.acquire","path":""})"));
+  // The device name shorthand fills in the operation and the path.
+  EXPECT(!spelledOut(R"({"name":"Rig"})", "setting.write", true));
+}
+
+// A signature covers the whole text of a message, so the whole text is one
+// request. With anything behind it a message is refused, or at least does not
+// count as one the client spelled out.
+void testNothingFollowsASignedRequest() {
+  const std::string request =
+      R"({"v":1,"id":3,"op":"session.apply","path":"owner.session"})";
+  const auto signable = [](const std::string &text) {
+    JsonDocument document;
+    const RequestCheck check = parse(document, text);
+    return check.ok && check.spelledOut;
+  };
+  EXPECT(signable(request));
+  EXPECT(signable(request + " \r\n\t"));
+  EXPECT(!signable(request + "x"));
+  EXPECT(!signable(request + request));
+  EXPECT(!signable(request + "." + request));
+  EXPECT(!signable(request + std::string("\0{}", 3)));
+
+  // Nor in single quotes, which ArduinoJson takes and JSON has not.
+  const std::string open = request.substr(0, request.size() - 1);
+  EXPECT(signable(open + R"(,"name":"Anna's \"box\"","args":[{"a":"}"}]})"));
+  EXPECT(!signable(open + R"(,"name":'Rig'})"));
+  EXPECT(!signable(open + R"(,'name':"Rig"})"));
+  EXPECT(!signable(open + R"(,"name":'.)" + request + R"('})"));
+}
+
 int main() {
   testRequestIdMatchesTheDocument();
   testRequestIdOfDamagedText();
@@ -266,6 +318,8 @@ int main() {
   testDeviceNameShorthand();
   testOtaControlShorthand();
   testMaximumSizeRequest();
+  testSpelledOut();
+  testNothingFollowsASignedRequest();
   if (failures != 0) {
     std::fprintf(stderr, "%d request envelope check(s) failed\n", failures);
     return 1;

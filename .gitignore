@@ -3,3 +3,4 @@
 *.pyc
 __pycache__/
 RadBLE-*.tar.gz
+lockbox-owner-key.txt

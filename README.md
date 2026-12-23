@@ -110,8 +110,8 @@ confirms again, so neither can hold the server task for long.
 Serial logging is terse by default: one `request` line (operation and path,
 printable ASCII, cut at 48 characters) and one `terminal` line per request,
 OTA status changes, and warnings. Build with `-D RADBLE_VERBOSE_LOG` to also
-print every response (lease tokens and resume keys masked), event and OTA
-progress frame.
+print every response (lease tokens, resume keys and `"key"` strings masked),
+event and OTA progress frame.
 
 Device names are 1 to 24 letters, digits, spaces, dots, dashes and
 underscores, also when loaded from NVS. A name can change at most once every
@@ -286,6 +286,24 @@ operation, path, lease and whether the link is paired; a failure it returns
 goes back to the client. Products use it to refuse operations by state or to
 ask for consent on the device.
 
+`Callbacks::requestVerifyHandler` (optional, both modes) is for a product that
+takes only signed requests. It sees the exact bytes of every request that is
+not a read, before the server acts on it, so also before `control.acquire`,
+`control.renew` and `control.release`, which never reach `authorizeHandler`. A
+failure it returns goes back to the client. `RequestMessage::spelledOut` is
+false when the server had to fill in the request's `id`, `op` or `path`, and
+when the message is not one object in standard JSON with nothing after it: what
+runs is then not what the client wrote, or not all of it, so refuse such a
+request when it is signed. The server answers an `id` it still remembers with its first answer and
+does not ask again; it remembers four, so a product that must never act twice
+keeps its own record of the ids it accepted.
+
+A handler that hands out a secret once sets `Result::confidential`. The result
+then goes only to the requesting connection, as an indication: it is not left
+in the response characteristic, which every paired client can read, and a
+repeated `id` gets `resource_unavailable` instead of the secret. The same holds
+for a `sensor.readMany` that such a result is part of.
+
 `examples/PairedServer` shows the whole integration.
 
 ## Protocol contract
@@ -304,6 +322,59 @@ Generate a TypeScript module for a client repository:
 ```sh
 python3 scripts/generate_protocol.py --typescript /path/to/ble.generated.ts
 ```
+
+### Lockbox owner protocol
+
+[`protocol/lkbx-owner-v1.json`](protocol/lkbx-owner-v1.json) describes how an
+app becomes the owner of a Lockbox and controls it with signed requests: the
+labels and prefixes, paths, actions, field types and limits, errors, and test
+vectors. A Lockbox offers it only when its firmware says so: other firmware
+answers `unknown_path` to a read of `owner.claim`.
+
+An owner is an app that holds a 32-byte key. The box makes the key after
+someone pressed its button and hands it over once:
+
+1. Pair with the box, take the lease and write `owner.claim` with the app's
+   name. Read `owner.claim` once a second until its `state` is `ready`; that
+   answer carries the key as text.
+2. Read `owner.challenge` and send `owner.confirm`, signed. Only then does the
+   box keep the key.
+
+From then on the box takes signed requests only. Every request that is not a
+read ends in a signature over its own bytes and the challenge of the
+connection:
+
+```text
+key id      = first 8 bytes of HMAC-SHA256(key, "lkbx-owner-id-v1"), lowercase hex
+command key = HMAC-SHA256(key, "lkbx-owner-cmd-v1")
+head        = the request without its closing brace
+signature   = base64url(HMAC-SHA256(command key,
+                "o1.cmd." + key id + "." + challenge + "." + head))
+request     = head + ',"sig":"' + signature + '"}'
+```
+
+The app can keep the key on its server and let the phone pass on challenges,
+requests and answers. `owner.status` answers such a server with a status signed
+over its nonce, so it does not have to trust the phone. Three checks are the
+server's own:
+
+- It signs over a challenge only when the text matches the `pattern` of the
+  contract. The vectors contain some that it has to refuse (`badChallenges`).
+- It makes the key id from its own key, and never signs over the `kid` that
+  came with a challenge.
+- It makes every nonce itself and takes one answer to it, within two minutes.
+
+A signature does not hide anything: the phone reads every request it carries,
+the duration of a session too, also when the box does not show it.
+
+To try it, use
+[`examples/LockboxOwnerApp`](examples/LockboxOwnerApp/lockbox_owner_app.py): one
+Python file that claims a box, offers a lock, reads the signed status and opens
+the box, from the command line of a laptop. Its class `OwnerKey` is the part
+that can live on a server.
+
+`tests/test_lkbx_owner.py` rebuilds the vectors and is a complete example of
+both signatures. The vectors' key is public: never put it in a box.
 
 ## Compatibility
 
