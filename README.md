@@ -70,6 +70,11 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 };
 ```
 
+NimBLE stops advertising when a client connects, so this server takes one
+client at a time. A product that several clients use together also starts
+advertising in `onConnect` while it has room for another connection. It should
+run `Security::Paired`: anyone nearby can join an open server.
+
 `leaseReleaseHandler` must be safe to call more than once and from two tasks.
 When the lease holder disconnects it runs on the NimBLE host task straight
 away, so outputs stop even if the server task is busy, and again on the server
@@ -135,7 +140,8 @@ client holds the control lease:
 ```
 
 The lease stays with its holder, and every other command still needs it. Only
-the number 0 counts as a speed of zero.
+the number 0 counts as a speed of zero. A second client can connect only while
+the product still advertises (see `ServerCallbacks` above).
 
 This applies to a product that lists the path as writable. Its
 `target.emergencyStop` must stop the motion whatever the machine is doing,
