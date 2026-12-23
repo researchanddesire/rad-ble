@@ -367,6 +367,12 @@ server's own:
 A signature does not hide anything: the phone reads every request it carries,
 the duration of a session too, also when the box does not show it.
 
+To try it, use
+[`examples/LockboxOwnerApp`](examples/LockboxOwnerApp/lockbox_owner_app.py): one
+Python file that claims a box, offers a lock, reads the signed status and opens
+the box, from the command line of a laptop. Its class `OwnerKey` is the part
+that can live on a server.
+
 `tests/test_lkbx_owner.py` rebuilds the vectors and is a complete example of
 both signatures. The vectors' key is public: never put it in a box.
 
