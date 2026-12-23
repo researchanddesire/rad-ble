@@ -204,7 +204,7 @@
           "emergencyUnlock": {
             "type": "boolean",
             "required": true,
-            "description": "Whether the wearer can open the box in an emergency. The wearer sees this before accepting. When false, the box still switches it on by itself if it loses its clock during the session."
+            "description": "Whether the wearer can open the box in an emergency. The wearer sees this before accepting. The owner can switch it on later (setTime), and nobody can switch it off."
           },
           "breakEnabled": {
             "type": "boolean",
@@ -341,7 +341,7 @@
       },
       "clock": {
         "type": "boolean",
-        "description": "False when the box lost its clock during the session, after losing all power. It has then started the stored duration again, and emergency unlock is on for the rest of the session."
+        "description": "False when the box lost its clock during the session, after losing all power. The lock then goes on with the time that was left when the box last wrote it down, which it does every ten minutes while it is awake and every few hours while it sleeps. The time without power counts once the box gets the real time again over Wi-Fi."
       },
       "event": {
         "type": "integer",
