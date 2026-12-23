@@ -15,6 +15,7 @@
 - Add the optional `requestVerifyHandler` callback for products that take only signed requests. It sees the exact bytes of every request that is not a read before the server acts on it, the lease operations included. `RequestMessage::spelledOut` tells whether the client wrote `id`, `op` and `path` itself, in one JSON object with nothing after it. Without the callback nothing changes.
 - Add `Result::confidential` for a secret a handler hands over once: the response is indicated to the requesting connection only, is not left in the readable response value, and is not kept for a repeated request id. This also holds inside a `sensor.readMany`.
 - Add `protocol/lkbx-owner-v1.json`, the owner key and signed commands of the Lockbox, with test vectors. See "Lockbox owner protocol" in the README. New error codes: `challenge_expired`, `owner_exists`, `request_replayed`.
+- Add `examples/LockboxOwnerApp`, an owner app for a laptop in one Python file.
 
 Hardening (no wire format changes for existing clients except where noted):
 
