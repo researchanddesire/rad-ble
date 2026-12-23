@@ -1533,23 +1533,22 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
                 "Another client owns the control lease", "{}", "", "");
       return true;
     }
-    if (leaseOwner_ != 0xffff && deadlinePassed(now, leaseExpiresAt_)) {
-      releaseLeaseOutputs();
-      leaseOwner_ = 0xffff;
-      leaseToken_ = 0;
-      leaseExpiresAt_ = 0;
-    }
+    expireLease();
     uint32_t ttlSeconds = document["args"]["ttl"] | 10U;
     ttlSeconds = constrain(ttlSeconds, 1U, 30U);
+    const char *onExpiry = document["args"]["onExpiry"] | "";
+    leaseStopsOnExpiry_ = strcmp(onExpiry, "stop") == 0 &&
+                          config_.callbacks.leaseStopHandler != nullptr;
     leaseOwner_ = connection;
     leaseToken_ = esp_random();
     if (leaseToken_ == 0)
       leaseToken_ = 1;
     leaseExpiresAt_ = now + ttlSeconds * 1000U;
-    char result[48];
-    snprintf(result, sizeof(result), "{\"lease\":%lu,\"ttlMs\":%lu}",
+    char result[64];
+    snprintf(result, sizeof(result), "{\"lease\":%lu,\"ttlMs\":%lu%s}",
              static_cast<unsigned long>(leaseToken_),
-             static_cast<unsigned long>(ttlSeconds * 1000U));
+             static_cast<unsigned long>(ttlSeconds * 1000U),
+             leaseStopsOnExpiry_ ? ",\"onExpiry\":\"stop\"" : "");
     sendStage(connection, id, "completed", true, "", "", result,
               currentStateName(), currentStateName());
     publishEvent("{\"event\":\"control.lease.acquired\",\"ttlMs\":" +
@@ -2555,6 +2554,8 @@ void Server::expireLease() {
     streamActive_ = false;
     streamRateHz_ = 0;
     releaseLeaseOutputs();
+    if (leaseStopsOnExpiry_)
+      config_.callbacks.leaseStopHandler(leaseOwner_, config_.context);
     leaseOwner_ = 0xffff;
     leaseToken_ = 0;
     leaseExpiresAt_ = 0;

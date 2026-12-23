@@ -62,7 +62,8 @@ struct Handled {
 class Device {
 public:
   explicit Device(const std::vector<radble::Resource> &resources = MACHINE,
-                  radble::Security security = radble::Security::Open)
+                  radble::Security security = radble::Security::Open,
+                  bool stopsOnExpiry = true)
       : resources_(resources) {
     host::clients.clear();
     host::answers.clear();
@@ -80,6 +81,10 @@ public:
       ++static_cast<Device *>(context)->leaseReleases;
     };
     config.callbacks.authorizeHandler = authorize;
+    if (stopsOnExpiry)
+      config.callbacks.leaseStopHandler = [](uint16_t connection, void *context) {
+        static_cast<Device *>(context)->expiryStops.push_back(connection);
+      };
     config.context = this;
     config.security = security;
     EXPECT(server_.begin(&gatt_, config));
@@ -142,18 +147,25 @@ public:
 
   // Takes the control lease and returns the field that names it in a request.
   std::string acquire(uint16_t connection, int seconds = 10) {
-    const Answer answer =
-        send(connection, R"("op":"control.acquire","args":{"ttl":)" +
-                             std::to_string(seconds) + "}");
-    EXPECT_CODE(answer, "ok");
+    return leaseField(send(connection, acquisition(seconds)));
+  }
+
+  static std::string acquisition(int seconds, const std::string &more = "") {
+    return R"("op":"control.acquire","args":{"ttl":)" + std::to_string(seconds) +
+           more + "}";
+  }
+
+  static std::string leaseField(const Answer &acquired) {
+    EXPECT_CODE(acquired, "ok");
     return R"("lease":)" +
-           std::to_string(answer.json["result"]["lease"].as<uint32_t>());
+           std::to_string(acquired.json["result"]["lease"].as<uint32_t>());
   }
 
   std::vector<Handled> handled;
   std::vector<uint32_t> authorizedLeases;
   const char *refuse = nullptr; // error code the product's authorizeHandler gives
   int leaseReleases = 0;
+  std::vector<uint16_t> expiryStops; // whose lease ended with a stop
 
 private:
   static radble::Result handleCommand(JsonObjectConst request, void *context) {
@@ -380,6 +392,78 @@ void testDisconnects() {
   device.acquire(REMOTE);
 }
 
+const std::string STOP_ON_EXPIRY = R"(,"onExpiry":"stop")";
+
+// A client that asked for it: the machine stops once when its lease runs out,
+// counted from the last renewal.
+void testStopWhenLeaseRunsOut() {
+  Device device;
+  const Answer acquired = device.send(PHONE, Device::acquisition(5, STOP_ON_EXPIRY));
+  EXPECT(acquired.json["result"]["onExpiry"] == "stop");
+  const std::string lease = Device::leaseField(acquired);
+  device.wait(4000);
+  EXPECT_CODE(device.send(PHONE, R"("op":"control.renew","args":{"ttl":5},)" + lease), "ok");
+  device.wait(4000);
+  EXPECT(device.expiryStops.empty());
+  device.wait(1000);
+  EXPECT(device.expiryStops == std::vector<uint16_t>({PHONE}));
+  EXPECT_CODE(device.send(PHONE, speed("50") + "," + lease), "lease_required");
+  device.wait(60000);
+  EXPECT(device.expiryStops.size() == 1 && device.leaseReleases == 1);
+}
+
+// Without the argument the machine keeps running, as before. So it does after a
+// lease that ended in another way: the product itself handles a lost connection.
+void testOtherLeaseEndsDoNotStop() {
+  Device device;
+  const Answer plain = device.send(PHONE, Device::acquisition(5));
+  EXPECT(plain.json["result"]["onExpiry"].isNull());
+  device.wait(5000);
+  EXPECT(device.leaseReleases == 1);
+
+  const std::string released =
+      Device::leaseField(device.send(PHONE, Device::acquisition(5, STOP_ON_EXPIRY)));
+  EXPECT_CODE(device.send(PHONE, R"("op":"control.release",)" + released), "ok");
+  device.wait(5000);
+  device.acquire(PHONE, 5);
+  device.wait(5000);
+
+  EXPECT_CODE(device.send(PHONE, Device::acquisition(5, STOP_ON_EXPIRY)), "ok");
+  device.disconnect(PHONE);
+  device.wait(5000);
+  EXPECT(device.expiryStops.empty());
+}
+
+// Another client takes over in the moment after the lease ran out: the machine
+// has stopped before the new lease begins, and that lease has its own setting.
+void testTakeoverAfterExpiry() {
+  Device device;
+  device.send(PHONE, Device::acquisition(5, STOP_ON_EXPIRY));
+  host::nowMs += 5000;
+  device.acquire(REMOTE, 5);
+  EXPECT(device.expiryStops == std::vector<uint16_t>({PHONE}));
+  EXPECT(device.leaseReleases == 1);
+  device.wait(5000);
+  EXPECT(device.expiryStops.size() == 1 && device.leaseReleases == 2);
+}
+
+// The answer never promises a stop that will not come.
+void testUnknownExpiryIsNotRepeated() {
+  Device device;
+  EXPECT(device.send(PHONE, Device::acquisition(5, R"(,"onExpiry":"pause")"))
+             .json["result"]["onExpiry"].isNull());
+  device.wait(5000);
+  EXPECT(device.expiryStops.empty());
+}
+
+void testProductWithoutExpiryStop() {
+  Device device(MACHINE, radble::Security::Open, false);
+  EXPECT(device.send(PHONE, Device::acquisition(5, STOP_ON_EXPIRY))
+             .json["result"]["onExpiry"].isNull());
+  device.wait(5000);
+  EXPECT(device.leaseReleases == 1);
+}
+
 } // namespace
 
 int main() {
@@ -395,6 +479,11 @@ int main() {
   testPairingStays();
   testStopRunsAfterWaitingRequests();
   testDisconnects();
+  testStopWhenLeaseRunsOut();
+  testOtherLeaseEndsDoNotStop();
+  testTakeoverAfterExpiry();
+  testUnknownExpiryIsNotRepeated();
+  testProductWithoutExpiryStop();
   if (failures != 0) {
     std::fprintf(stderr, "%d server check(s) failed\n", failures);
     return 1;

@@ -147,6 +147,22 @@ A stop still passes the other checks (pairing in `Security::Paired`, `ifState`,
 dropped when its sender disconnects before that. A client that is answered
 `busy` sends it again with a new `id`. Older firmware answers `lease_required`.
 
+### Stopping when the lease runs out
+
+A machine keeps running when the lease of its controller runs out, so that a
+phone in a pocket does not end a session. A client whose machine must not run on
+without it, such as a page that may freeze, says so when it takes the lease:
+
+```json
+{"v":1,"id":9,"op":"control.acquire","args":{"ttl":5,"onExpiry":"stop"}}
+```
+
+When this lease runs out, `Callbacks::leaseStopHandler` stops the motion as the
+product does when that client's connection drops. `control.renew` keeps the
+setting, and `control.release` stops nothing by itself. The answer repeats
+`"onExpiry":"stop"` only when the device will do it: a product without the
+handler and older firmware leave it out.
+
 ## Direct OTA
 
 `CHANNEL_APPLICATION_OTA` (and `CHANNEL_FILESYSTEM_OTA`) let a client write a

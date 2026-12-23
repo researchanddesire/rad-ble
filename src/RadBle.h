@@ -121,6 +121,10 @@ using OtaDataHandler = Result (*)(const uint8_t *data, size_t length,
 using OtaSafetyHandler = Result (*)(bool starting, const char *component,
                                     void *context);
 using LeaseReleaseHandler = void (*)(void *context);
+// The lease of a client that took it with "onExpiry":"stop" ran out: stop the
+// motion as when that client's connection drops. Runs on the server task, once
+// per lease, after leaseReleaseHandler.
+using LeaseStopHandler = void (*)(uint16_t connection, void *context);
 using StreamSafetyHandler = Result (*)(const char *path, uint16_t rateHz,
                                        void *context);
 // leaseReleaseHandler must be safe to call more than once and from two tasks:
@@ -213,6 +217,8 @@ struct Callbacks {
   // the server's own Wi-Fi, device name, restart and OTA operations included,
   // and before a stop without it.
   AuthorizeHandler authorizeHandler;
+  // Optional: lets a client ask that the motion stops when its lease runs out.
+  LeaseStopHandler leaseStopHandler;
 };
 
 // Which releases direct OTA installs. Every image must come with the signed
@@ -437,6 +443,7 @@ private:
   uint16_t leaseOwner_ = 0xffff;
   uint32_t leaseToken_ = 0;
   uint32_t leaseExpiresAt_ = 0;
+  bool leaseStopsOnExpiry_ = false;
   static constexpr size_t RESPONSE_CACHE_SIZE = 4;
   response::Sessions<MYNEWT_VAL(BLE_MAX_CONNECTIONS)> responseSessions_;
   uint32_t currentResponseSession_ = 0;
