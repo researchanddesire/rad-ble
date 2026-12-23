@@ -20,8 +20,9 @@ struct RequestCheck {
   uint32_t id;          // request id; 0 when the request could not be read
   const char *code;     // error code when !ok
   const char *message;  // error message when !ok
-  // The client wrote an unsigned 32-bit id, an op and a path itself. False when
-  // one was missing or of another type, also when a default below filled it in.
+  // The client wrote an unsigned 32-bit id, an op and a path itself, and the
+  // message is that request and nothing else (isOneObject). False when one was
+  // missing or of another type, also when a default below filled it in.
   bool spelledOut = false;
 };
 
@@ -79,6 +80,33 @@ inline uint32_t requestId(const uint8_t *data, size_t length) {
   return id;
 }
 
+// Whether the bytes are one object in standard JSON, with nothing but white
+// space around it. ArduinoJson is less strict: it stops reading at the end of
+// the object, and it takes text in single quotes. A signature covers every byte
+// of a message, so every byte has to belong to the request that runs. Expects
+// text that ArduinoJson read as an object.
+inline bool isOneObject(const uint8_t *data, size_t length) {
+  int depth = 0;
+  bool ended = false;
+  for (size_t at = 0; at < length; ++at) {
+    const uint8_t symbol = data[at];
+    if (symbol == ' ' || symbol == '\t' || symbol == '\r' || symbol == '\n')
+      continue;
+    if (ended || symbol == '\'')
+      return false;
+    if (symbol == '"') {
+      ++at;
+      while (at < length && data[at] != '"')
+        at += data[at] == '\\' ? 2 : 1;
+    } else if (symbol == '{' || symbol == '[') {
+      ++depth;
+    } else if (symbol == '}' || symbol == ']') {
+      ended = --depth == 0;
+    }
+  }
+  return ended;
+}
+
 // Parses `length` bytes (no terminator needed) into `document`, applies the
 // defaults v1 allows, and validates the envelope:
 // - a missing or non-integer `id` becomes `fallbackId`;
@@ -103,7 +131,8 @@ inline RequestCheck parseRequestEnvelope(JsonDocument &document,
 
   const bool spelledOut = document["id"].is<uint32_t>() &&
                           document["op"].is<const char *>() &&
-                          document["path"].is<const char *>();
+                          document["path"].is<const char *>() &&
+                          isOneObject(data, length);
   if (!document["id"].is<uint32_t>())
     document["id"] = fallbackId;
   if (document["v"].isNull())

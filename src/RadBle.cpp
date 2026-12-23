@@ -1709,6 +1709,7 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
     JsonDocument combined;
     JsonArray values = combined["values"].to<JsonArray>();
     bool allOk = true;
+    bool confidential = false;
     for (JsonVariantConst entry : paths) {
       if (!entry.is<const char *>()) {
         allOk = false;
@@ -1722,6 +1723,7 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
       child["args"].to<JsonObject>();
       const Result item = config_.callbacks.commandHandler(
           child.as<JsonObjectConst>(), config_.context);
+      confidential |= item.confidential;
       JsonObject output = values.add<JsonObject>();
       output["path"] = entry.as<const char *>();
       output["ok"] = item.ok;
@@ -1739,7 +1741,7 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
     sendStage(connection, id, allOk ? "completed" : "failed",
               allOk, allOk ? "" : "unknown_path",
               allOk ? "" : "One or more sensor paths failed", result,
-              currentStateName(), currentStateName());
+              currentStateName(), currentStateName(), confidential);
     return true;
   }
 

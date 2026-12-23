@@ -60,10 +60,13 @@
       "sig is the last field of the request, written exactly as in message, with nothing after it. The box checks the bytes it received and never rewrites the JSON, so the order and spacing of the other fields are the client's own.",
       "A signed request writes id, op and path itself; an operation without a path has \"path\":\"\".",
       "challenge is the text the box returned, not its bytes. It belongs to one connection and ends after challengeTtlMs, with the next read of owner.challenge, or when the connection ends.",
+      "Whoever signs refuses a challenge that does not match its pattern (challenge.result.challenge) and signs nothing with it, because the text becomes part of what is signed. vectors.badChallenges are examples.",
       "Under one challenge every signed request has a higher id than the last one the box accepted.",
       "Every request on one connection has its own id, also when a refused request is sent again: RAD BLE answers a repeated id with its first answer. After challenge_expired, read a new challenge and sign the request again with a new, higher id.",
       "An owned box takes only signed requests for everything that is not a read: the lease operations, sessions, settings and Wi-Fi. A signature does not replace the lease: session.apply and setting.write also carry the lease that a signed control.acquire returned.",
-      "Reads are never signed. Only owner.status is proof of the state of the box."
+      "Reads are never signed. Only owner.status is proof of the state of the box.",
+      "Whoever checks a status makes the nonce itself, takes one answer to it, and only within challengeTtlMs. An older answer shows what the box once did, not what it does.",
+      "A signature proves who wrote a request, it does not hide it. The phone that carries a request can read it, the duration too, also when timeDisplay is false."
     ]
   },
   "paths": {
@@ -166,7 +169,11 @@
     "result": {
       "v": "1",
       "kid": "the key id",
-      "challenge": "base64url of challengeBytes random bytes",
+      "challenge": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{22}$",
+        "description": "base64url of challengeBytes random bytes."
+      },
       "ttlMs": 120000
     }
   },
@@ -197,7 +204,7 @@
           "emergencyUnlock": {
             "type": "boolean",
             "required": true,
-            "description": "Whether the wearer can open the box in an emergency. The wearer sees this before accepting."
+            "description": "Whether the wearer can open the box in an emergency. The wearer sees this before accepting. When false, the box still switches it on by itself if it loses its clock during the session."
           },
           "breakEnabled": {
             "type": "boolean",
@@ -334,7 +341,7 @@
       },
       "clock": {
         "type": "boolean",
-        "description": "False when the box lost its clock during the session, after losing all power, and has started the stored duration again."
+        "description": "False when the box lost its clock during the session, after losing all power. It has then started the stored duration again, and emergency unlock is on for the rest of the session."
       },
       "event": {
         "type": "integer",
@@ -358,7 +365,7 @@
     "signature_invalid": "The signature does not match: another key, another challenge, or a changed request.",
     "challenge_expired": "No challenge is valid on this connection. Read a new one.",
     "request_replayed": "The id is not higher than the last one accepted under this challenge.",
-    "invalid_request": "A signed request leaves out id, op or path.",
+    "invalid_request": "A signed request leaves out id, op or path, or is not one object in standard JSON with nothing after it.",
     "owner_exists": "owner.claim on a box that has an owner.",
     "busy": "The box holds a session that is not the owner's, or is occupied for a moment.",
     "invalid_state": "Not possible now: no such session, a claim or release on a locked box, a new offer during the owner's own session or the emergency lockout, a read of owner.challenge or owner.status on a box without an owner.",
@@ -375,6 +382,41 @@
     "commandKeyHex": "8592244d3449961e887f7b47e145e2c58bebd29dce0dddbc11902a61c0434ce6",
     "statusKeyHex": "b502b8287beb6487bd06cca461a408ab1a0915c57d2a28eb2fb49e9d614cdec2",
     "challenge": "oKGio6SlpqeoqaqrrK2urw",
+    "badChallenges": [
+      {
+        "name": "empty",
+        "challenge": ""
+      },
+      {
+        "name": "one character short",
+        "challenge": "oKGio6SlpqeoqaqrrK2ur"
+      },
+      {
+        "name": "one character more",
+        "challenge": "oKGio6SlpqeoqaqrrK2urwA"
+      },
+      {
+        "name": "padded",
+        "challenge": "oKGio6SlpqeoqaqrrK2urw=="
+      },
+      {
+        "name": "plain base64",
+        "challenge": "+/Gio6SlpqeoqaqrrK2urw"
+      },
+      {
+        "name": "a line break after it",
+        "challenge": "oKGio6SlpqeoqaqrrK2urw\n",
+        "note": "Some languages let $ match before a line break at the end."
+      },
+      {
+        "name": "a line break before it",
+        "challenge": "\noKGio6SlpqeoqaqrrK2urw"
+      },
+      {
+        "name": "more text after a valid one",
+        "challenge": "oKGio6SlpqeoqaqrrK2urw.{}"
+      }
+    ],
     "commands": [
       {
         "name": "confirm",

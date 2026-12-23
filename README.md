@@ -291,16 +291,18 @@ takes only signed requests. It sees the exact bytes of every request that is
 not a read, before the server acts on it, so also before `control.acquire`,
 `control.renew` and `control.release`, which never reach `authorizeHandler`. A
 failure it returns goes back to the client. `RequestMessage::spelledOut` is
-false when the server had to fill in the request's `id`, `op` or `path`: what
-runs is then not what the client wrote, so refuse such a request when it is
-signed. The server answers an `id` it still remembers with its first answer and
+false when the server had to fill in the request's `id`, `op` or `path`, and
+when the message is not one object in standard JSON with nothing after it: what
+runs is then not what the client wrote, or not all of it, so refuse such a
+request when it is signed. The server answers an `id` it still remembers with its first answer and
 does not ask again; it remembers four, so a product that must never act twice
 keeps its own record of the ids it accepted.
 
 A handler that hands out a secret once sets `Result::confidential`. The result
 then goes only to the requesting connection, as an indication: it is not left
 in the response characteristic, which every paired client can read, and a
-repeated `id` gets `resource_unavailable` instead of the secret.
+repeated `id` gets `resource_unavailable` instead of the secret. The same holds
+for a `sensor.readMany` that such a result is part of.
 
 `examples/PairedServer` shows the whole integration.
 
@@ -353,7 +355,15 @@ request     = head + ',"sig":"' + signature + '"}'
 
 The app can keep the key on its server and let the phone pass on challenges,
 requests and answers. `owner.status` answers such a server with a status signed
-over its nonce, so it does not have to trust the phone.
+over its nonce, so it does not have to trust the phone. Two checks are the
+server's own:
+
+- It signs over a challenge only when the text matches the `pattern` of the
+  contract. The vectors contain some that it has to refuse (`badChallenges`).
+- It makes every nonce itself and takes one answer to it, within two minutes.
+
+A signature does not hide anything: the phone reads every request it carries,
+the duration of a session too, also when the box does not show it.
 
 `tests/test_lkbx_owner.py` rebuilds the vectors and is a complete example of
 both signatures. The vectors' key is public: never put it in a box.

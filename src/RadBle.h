@@ -175,9 +175,11 @@ struct RequestMessage {
   uint32_t id;
   const char *operation;  // as it will run: "state.request" is "target.set"
   const char *path;       // empty when the request has none
-  // The client wrote id, op and path itself. When false the server filled in
-  // at least one of them (from the characteristic written, or a random id), so
-  // the bytes alone do not say what will run. A signed request needs this.
+  // The client wrote id, op and path itself, and the bytes are one JSON object
+  // with nothing after it. When false the server filled in at least one of them
+  // (from the characteristic written, or a random id), or not every byte belongs
+  // to the request, so the bytes do not say what will run. A signed request
+  // needs this.
   bool spelledOut;
   // The link is encrypted with a key from passkey pairing.
   bool paired;

@@ -93,6 +93,22 @@ class LockboxOwnerProtocolTests(unittest.TestCase):
                     self.assertIn(name, body)
                 self.check_request(body)
 
+    def test_a_signer_checks_the_challenge(self):
+        """A challenge becomes part of the signed text as it came. So the contract
+        says what one looks like, as it does for the nonce of a status, and that
+        nothing else is signed."""
+        nonce = OWNER["status"]["args"]["nonce"]["pattern"]
+        challenge = OWNER["challenge"]["result"]["challenge"]
+        self.assertIsInstance(challenge, dict, "no pattern to check it with")
+        self.assertEqual(challenge["pattern"], nonce)
+        self.assertTrue(re.fullmatch(nonce, self.vectors["challenge"]))
+        self.assertTrue(any("challenge" in rule and "refuse" in rule
+                            for rule in OWNER["signing"]["rules"]),
+                        "no rule tells the signer to refuse any other text")
+        for bad in self.vectors["badChallenges"]:
+            with self.subTest(bad["name"]):
+                self.assertFalse(re.fullmatch(nonce, bad["challenge"]))
+
     def check_request(self, body):
         self.assertIn(body["op"], MANIFEST["operations"].values())
         if body["op"] == "control.acquire":
@@ -212,6 +228,17 @@ class LockboxOwnerProtocolTests(unittest.TestCase):
             for operation in item["operations"]:
                 if operation.endswith(".read"):
                     self.assertFalse(item["signed"])
+
+
+class ACombinedReadTest(unittest.TestCase):
+    def test_a_confidential_answer_stays_confidential(self):
+        """Also when it is read together with others (sensor.readMany). The
+        answer to owner.claim is one."""
+        source = (ROOT / "src" / "RadBle.cpp").read_text()
+        start = source.index('if (operation == "sensor.readMany")')
+        body = source[start:source.index("return true;\n  }\n", source.index(
+            "serializeJson(combined, result);", start))]
+        self.assertIn("item.confidential", body)
 
 
 if __name__ == "__main__":
