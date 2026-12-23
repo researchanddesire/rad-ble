@@ -126,6 +126,10 @@ using OtaDataHandler = Result (*)(const uint8_t *data, size_t length,
 using OtaSafetyHandler = Result (*)(bool starting, const char *component,
                                     void *context);
 using LeaseReleaseHandler = void (*)(void *context);
+// The lease of a client that took it with "onExpiry":"stop" ran out: stop the
+// motion as when that client's connection drops. Runs on the server task, once
+// per lease, after leaseReleaseHandler.
+using LeaseStopHandler = void (*)(uint16_t connection, void *context);
 using StreamSafetyHandler = Result (*)(const char *path, uint16_t rateHz,
                                        void *context);
 // leaseReleaseHandler must be safe to call more than once and from two tasks:
@@ -153,12 +157,13 @@ struct OtaRelease {
 // Return a failure to refuse the release.
 using OtaVerifyHandler = Result (*)(const OtaRelease &release, void *context);
 
-// An operation that needs the control lease, about to run.
+// An operation that needs the control lease, about to run, or a stop without it
+// (README "Stopping without the lease").
 struct AccessRequest {
   uint16_t connection;
   const char *operation;
   const char *path;     // empty when the request has none
-  uint32_t lease;
+  uint32_t lease;       // 0 when the client does not hold it
   // The link is encrypted with a key from passkey pairing (always false in
   // Security::Open, where nothing pairs).
   bool paired;
@@ -238,7 +243,8 @@ struct Callbacks {
   // Optional extra check on a verified direct OTA release.
   OtaVerifyHandler otaVerifyHandler;
   // Optional: consulted before every operation that needs the control lease,
-  // the server's own Wi-Fi, device name, restart and OTA operations included.
+  // the server's own Wi-Fi, device name, restart and OTA operations included,
+  // and before a stop without it.
   AuthorizeHandler authorizeHandler;
   // Optional: sees the exact bytes of every request that is not a read, for a
   // product that accepts only signed requests. Runs once per request, before
@@ -246,6 +252,8 @@ struct Callbacks {
   // authorizeHandler. A repeated id the server still remembers gets the first
   // answer again and does not come here a second time.
   RequestVerifyHandler requestVerifyHandler;
+  // Optional: lets a client ask that the motion stops when its lease runs out.
+  LeaseStopHandler leaseStopHandler;
 };
 
 // Which releases direct OTA installs. Every image must come with the signed
@@ -473,6 +481,7 @@ private:
   uint16_t leaseOwner_ = 0xffff;
   uint32_t leaseToken_ = 0;
   uint32_t leaseExpiresAt_ = 0;
+  bool leaseStopsOnExpiry_ = false;
   static constexpr size_t RESPONSE_CACHE_SIZE = 4;
   response::Sessions<MYNEWT_VAL(BLE_MAX_CONNECTIONS)> responseSessions_;
   uint32_t currentResponseSession_ = 0;

@@ -107,6 +107,21 @@ inline bool isOneObject(const uint8_t *data, size_t length) {
   return ended;
 }
 
+// The two requests that stop a device's motion: the emergency stop, and a speed
+// of zero. Any connected client may send them, also while another client holds
+// the control lease (README "Stopping without the lease"). Only the number 0 is
+// a speed of zero: nothing, null, false or text is not.
+inline bool requestStopsMotion(JsonVariantConst request) {
+  const char *operation = request["op"] | "";
+  const char *path = request["path"] | "";
+  if (strcmp(operation, "target.set") == 0)
+    return strcmp(path, "target.emergencyStop") == 0;
+  const JsonVariantConst value = request["args"]["value"];
+  return strcmp(operation, "setting.write") == 0 &&
+         strcmp(path, "motion.speed") == 0 && value.is<double>() &&
+         value.as<double>() == 0;
+}
+
 // Parses `length` bytes (no terminator needed) into `document`, applies the
 // defaults v1 allows, and validates the envelope:
 // - a missing or non-integer `id` becomes `fallbackId`;

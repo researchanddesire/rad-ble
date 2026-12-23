@@ -288,6 +288,19 @@ bool hasChannel(const Config &config, Channel channel) {
   return (config.channels & static_cast<ChannelMask>(channel)) != 0;
 }
 
+// A stop that runs without the control lease: the request is one of the two
+// stops, and the product lists its path as writable.
+bool offersStop(const Config &config, JsonVariantConst request) {
+  if (!requestStopsMotion(request))
+    return false;
+  const String path = request["path"] | "";
+  for (size_t index = 0; index < config.resourceCount; ++index)
+    if (path == config.resources[index].path &&
+        (config.resources[index].flags & RESOURCE_WRITABLE) != 0)
+      return true;
+  return false;
+}
+
 // In Security::Paired a characteristic the product created before begin()
 // (legacy characteristics sharing a UUID) must already carry the protection
 // the server would give it.
@@ -1533,23 +1546,22 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
                 "Another client owns the control lease", "{}", "", "");
       return true;
     }
-    if (leaseOwner_ != 0xffff && deadlinePassed(now, leaseExpiresAt_)) {
-      releaseLeaseOutputs();
-      leaseOwner_ = 0xffff;
-      leaseToken_ = 0;
-      leaseExpiresAt_ = 0;
-    }
+    expireLease();
     uint32_t ttlSeconds = document["args"]["ttl"] | 10U;
     ttlSeconds = constrain(ttlSeconds, 1U, 30U);
+    const char *onExpiry = document["args"]["onExpiry"] | "";
+    leaseStopsOnExpiry_ = strcmp(onExpiry, "stop") == 0 &&
+                          config_.callbacks.leaseStopHandler != nullptr;
     leaseOwner_ = connection;
     leaseToken_ = esp_random();
     if (leaseToken_ == 0)
       leaseToken_ = 1;
     leaseExpiresAt_ = now + ttlSeconds * 1000U;
-    char result[48];
-    snprintf(result, sizeof(result), "{\"lease\":%lu,\"ttlMs\":%lu}",
+    char result[64];
+    snprintf(result, sizeof(result), "{\"lease\":%lu,\"ttlMs\":%lu%s}",
              static_cast<unsigned long>(leaseToken_),
-             static_cast<unsigned long>(ttlSeconds * 1000U));
+             static_cast<unsigned long>(ttlSeconds * 1000U),
+             leaseStopsOnExpiry_ ? ",\"onExpiry\":\"stop\"" : "");
     sendStage(connection, id, "completed", true, "", "", result,
               currentStateName(), currentStateName());
     publishEvent("{\"event\":\"control.lease.acquired\",\"ttlMs\":" +
@@ -1790,9 +1802,14 @@ Server::dispatchToHandlers(uint16_t connection, uint32_t id,
   if (!operationIsReadOnly(operation)) {
     const uint32_t token = document["lease"] | 0U;
     if (!hasValidLease(connection, token)) {
-      sendStage(connection, id, "failed", false, "lease_required",
-                "Acquire a control lease first", "{}", before, before);
-      return;
+      if (!offersStop(config_, document.as<JsonVariantConst>())) {
+        sendStage(connection, id, "failed", false, "lease_required",
+                  "Acquire a control lease first", "{}", before, before);
+        return;
+      }
+      // Whoever holds the lease keeps it. The product's handlers get no lease
+      // rather than one that is stale or made up.
+      document.remove("lease");
     }
     if (otaActive_ && !operation.startsWith("ota.")) {
       sendStage(connection, id, "failed", false, "busy",
@@ -2552,6 +2569,8 @@ void Server::expireLease() {
     streamActive_ = false;
     streamRateHz_ = 0;
     releaseLeaseOutputs();
+    if (leaseStopsOnExpiry_)
+      config_.callbacks.leaseStopHandler(leaseOwner_, config_.context);
     leaseOwner_ = 0xffff;
     leaseToken_ = 0;
     leaseExpiresAt_ = 0;
