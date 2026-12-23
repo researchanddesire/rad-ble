@@ -148,12 +148,13 @@ struct OtaRelease {
 // Return a failure to refuse the release.
 using OtaVerifyHandler = Result (*)(const OtaRelease &release, void *context);
 
-// An operation that needs the control lease, about to run.
+// An operation that needs the control lease, about to run, or a stop without it
+// (README "Stopping without the lease").
 struct AccessRequest {
   uint16_t connection;
   const char *operation;
   const char *path;     // empty when the request has none
-  uint32_t lease;
+  uint32_t lease;       // 0 when the client does not hold it
   // The link is encrypted with a key from passkey pairing (always false in
   // Security::Open, where nothing pairs).
   bool paired;
@@ -209,7 +210,8 @@ struct Callbacks {
   // Optional extra check on a verified direct OTA release.
   OtaVerifyHandler otaVerifyHandler;
   // Optional: consulted before every operation that needs the control lease,
-  // the server's own Wi-Fi, device name, restart and OTA operations included.
+  // the server's own Wi-Fi, device name, restart and OTA operations included,
+  // and before a stop without it.
   AuthorizeHandler authorizeHandler;
 };
 

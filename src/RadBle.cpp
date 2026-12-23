@@ -288,6 +288,19 @@ bool hasChannel(const Config &config, Channel channel) {
   return (config.channels & static_cast<ChannelMask>(channel)) != 0;
 }
 
+// A stop that runs without the control lease: the request is one of the two
+// stops, and the product lists its path as writable.
+bool offersStop(const Config &config, JsonVariantConst request) {
+  if (!requestStopsMotion(request))
+    return false;
+  const String path = request["path"] | "";
+  for (size_t index = 0; index < config.resourceCount; ++index)
+    if (path == config.resources[index].path &&
+        (config.resources[index].flags & RESOURCE_WRITABLE) != 0)
+      return true;
+  return false;
+}
+
 // In Security::Paired a characteristic the product created before begin()
 // (legacy characteristics sharing a UUID) must already carry the protection
 // the server would give it.
@@ -1775,9 +1788,14 @@ Server::dispatchToHandlers(uint16_t connection, uint32_t id,
   if (!operationIsReadOnly(operation)) {
     const uint32_t token = document["lease"] | 0U;
     if (!hasValidLease(connection, token)) {
-      sendStage(connection, id, "failed", false, "lease_required",
-                "Acquire a control lease first", "{}", before, before);
-      return;
+      if (!offersStop(config_, document.as<JsonVariantConst>())) {
+        sendStage(connection, id, "failed", false, "lease_required",
+                  "Acquire a control lease first", "{}", before, before);
+        return;
+      }
+      // Whoever holds the lease keeps it. The product's handlers get no lease
+      // rather than one that is stale or made up.
+      document.remove("lease");
     }
     if (otaActive_ && !operation.startsWith("ota.")) {
       sendStage(connection, id, "failed", false, "busy",

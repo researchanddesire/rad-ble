@@ -124,6 +124,29 @@ Inside a request callback, `server.currentRequestConnection()` returns the
 connection handle that sent the request, for example to track which central
 last commanded motion. Outside a request it is `BLE_HS_CONN_HANDLE_NONE`.
 
+### Stopping without the lease
+
+Two requests stop a machine for every connected client, also while another
+client holds the control lease:
+
+```json
+{"v":1,"id":7,"op":"target.set","path":"target.emergencyStop"}
+{"v":1,"id":8,"op":"setting.write","path":"motion.speed","args":{"value":0}}
+```
+
+The lease stays with its holder, and every other command still needs it. Only
+the number 0 counts as a speed of zero.
+
+This applies to a product that lists the path as writable. Its
+`target.emergencyStop` must stop the motion whatever the machine is doing,
+homing included; list it without `RESOURCE_LEASE_REQUIRED`. The command handler
+gets the request without a `lease` when the sender does not hold it.
+
+A stop still passes the other checks (pairing in `Security::Paired`, `ifState`,
+`authorizeHandler`) and runs after the lease holder's queued requests. It is
+dropped when its sender disconnects before that. A client that is answered
+`busy` sends it again with a new `id`. Older firmware answers `lease_required`.
+
 ## Direct OTA
 
 `CHANNEL_APPLICATION_OTA` (and `CHANNEL_FILESYSTEM_OTA`) let a client write a
@@ -281,7 +304,8 @@ inject 123456 and accept any numeric comparison.
 
 `Callbacks::authorizeHandler` (optional, both modes) runs before every
 operation that needs the control lease, including the server's own Wi-Fi,
-device name, restart and OTA operations. It receives the connection,
+device name, restart and OTA operations, and before a stop sent without it
+(`lease` is then 0). It receives the connection,
 operation, path, lease and whether the link is paired; a failure it returns
 goes back to the client. Products use it to refuse operations by state or to
 ask for consent on the device.
