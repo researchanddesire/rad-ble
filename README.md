@@ -355,11 +355,13 @@ request     = head + ',"sig":"' + signature + '"}'
 
 The app can keep the key on its server and let the phone pass on challenges,
 requests and answers. `owner.status` answers such a server with a status signed
-over its nonce, so it does not have to trust the phone. Two checks are the
+over its nonce, so it does not have to trust the phone. Three checks are the
 server's own:
 
 - It signs over a challenge only when the text matches the `pattern` of the
   contract. The vectors contain some that it has to refuse (`badChallenges`).
+- It makes the key id from its own key, and never signs over the `kid` that
+  came with a challenge.
 - It makes every nonce itself and takes one answer to it, within two minutes.
 
 A signature does not hide anything: the phone reads every request it carries,

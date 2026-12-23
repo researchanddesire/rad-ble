@@ -61,6 +61,7 @@
       "A signed request writes id, op and path itself; an operation without a path has \"path\":\"\".",
       "challenge is the text the box returned, not its bytes. It belongs to one connection and ends after challengeTtlMs, with the next read of owner.challenge, or when the connection ends.",
       "Whoever signs refuses a challenge that does not match its pattern (challenge.result.challenge) and signs nothing with it, because the text becomes part of what is signed. vectors.badChallenges are examples.",
+      "The key id in the signed text is the signer's own, made from the owner key (ownerKey.keyId). A signer never takes the kid that came with a challenge for it, for the same reason.",
       "Under one challenge every signed request has a higher id than the last one the box accepted.",
       "Every request on one connection has its own id, also when a refused request is sent again: RAD BLE answers a repeated id with its first answer. After challenge_expired, read a new challenge and sign the request again with a new, higher id.",
       "An owned box takes only signed requests for everything that is not a read: the lease operations, sessions, settings and Wi-Fi. A signature does not replace the lease: session.apply and setting.write also carry the lease that a signed control.acquire returned.",

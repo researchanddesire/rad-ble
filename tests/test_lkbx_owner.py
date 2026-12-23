@@ -108,6 +108,9 @@ class LockboxOwnerProtocolTests(unittest.TestCase):
         for bad in self.vectors["badChallenges"]:
             with self.subTest(bad["name"]):
                 self.assertFalse(re.fullmatch(nonce, bad["challenge"]))
+        self.assertTrue(any("key id" in rule and "signer's own" in rule
+                            for rule in OWNER["signing"]["rules"]),
+                        "no rule tells the signer to use its own key id")
 
     def check_request(self, body):
         self.assertIn(body["op"], MANIFEST["operations"].values())
