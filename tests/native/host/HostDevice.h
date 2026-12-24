@@ -302,6 +302,7 @@ public:
   }
   size_t size() const { return value_.size(); }
   size_t max_size() const { return 512; }
+  size_t capacity() const { return max_size(); }
   uint8_t operator[](size_t index) const { return data()[index]; }
 
 private:
