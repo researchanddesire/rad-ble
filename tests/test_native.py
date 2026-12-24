@@ -16,11 +16,13 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "tests" / "native"
+SERVER_FLAGS = [str(ROOT / "src" / "RadBle.cpp"), "-I", str(NATIVE / "host"),
+                "-DARDUINOJSON_ENABLE_ARDUINO_STRING=1"]
 # What a suite needs besides its own source.
 EXTRA_FLAGS = {
     "test_ota_provenance": ["-lcrypto"],
-    "test_server": [str(ROOT / "src" / "RadBle.cpp"), "-I", str(NATIVE / "host"),
-                    "-DARDUINOJSON_ENABLE_ARDUINO_STRING=1"],
+    "test_server": SERVER_FLAGS,
+    "test_server_values": SERVER_FLAGS,
 }
 # The device headers src/RadBle.cpp includes.
 DEVICE_HEADERS = """

@@ -406,6 +406,10 @@ private:
   void refreshSnapshots();
   void refreshState(NimBLECharacteristic *characteristic,
                     const String &deviceValue);
+  void renewValue(NimBLECharacteristic *characteristic, const String &text);
+  void renewValue(NimBLECharacteristic *characteristic, const uint8_t *data,
+                  size_t length);
+  bool fitsMessage(size_t slot, const char *name, size_t length);
   void publishScheduledStream();
   void expireLease();
   void releaseLeaseOutputs();
@@ -457,6 +461,13 @@ private:
   NimBLECharacteristic *batteryCharacteristic_ = nullptr;
   NimBLECharacteristic *surfaces_[static_cast<size_t>(Surface::Count)]{};
   std::array<uint16_t, MYNEWT_VAL(BLE_MAX_CONNECTIONS)> stateSubscribers_;
+  // Bytes every value passed to renewValue can hold without growing: 0 until
+  // begin() has reserved them, then all of a message.
+  size_t valueRoom_ = 0;
+  // One slot for each surface, then one for events and one for OTA status.
+  static constexpr size_t EVENT_LOG_SLOT = static_cast<size_t>(Surface::Count);
+  static constexpr size_t OTA_STATUS_LOG_SLOT = EVENT_LOG_SLOT + 1;
+  guard::OversizeLog<OTA_STATUS_LOG_SLOT + 1> oversizeLog_;
   void *queue_ = nullptr;
   void *overflowQueue_ = nullptr;
   void *controlQueue_ = nullptr;

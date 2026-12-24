@@ -1,6 +1,7 @@
 #include "RadBle.h"
 #include "RadBleGuards.h"
 #include "RadBleRequest.h"
+#include "RadBleValue.h"
 
 #include <Preferences.h>
 #include <Update.h>
@@ -317,19 +318,36 @@ bool rejectConfig(const char *reason) {
   return false;
 }
 
-// NimBLE grows a value with realloc outside its lock, and setValue first sets
-// the length to zero. Values the server task rewrites get their full size
-// once, here, so later writes never move the buffer under a read the host
-// task is serving. `filler` must hold MAX_MESSAGE_BYTES bytes.
-void reserveValueCapacity(NimBLECharacteristic *characteristic,
+// The lock the NimBLE host task holds while it copies a value into the answer
+// to a read. It may be taken again by the task that holds it.
+class ValueLock {
+public:
+  ValueLock() : state_(ble_npl_hw_enter_critical()) {}
+  ~ValueLock() { ble_npl_hw_exit_critical(state_); }
+  ValueLock(const ValueLock &) = delete;
+  ValueLock &operator=(const ValueLock &) = delete;
+
+private:
+  uint32_t state_;
+};
+
+// NimBLE grows a value with realloc outside its lock. Values the server task
+// rewrites get their full size once, here, so renewValue never has to grow
+// them and no buffer moves under a read the host task is serving. `filler`
+// must hold MAX_MESSAGE_BYTES bytes. Returns whether the value now has room
+// for a whole message; a characteristic the product does not have counts as
+// ready.
+bool reserveValueCapacity(NimBLECharacteristic *characteristic,
                           const uint8_t *filler) {
   if (characteristic == nullptr)
-    return;
+    return true;
   const NimBLEAttValue current = characteristic->getValue();
   const size_t capacity =
       std::min<size_t>(MAX_MESSAGE_BYTES, current.max_size());
   characteristic->setValue(filler, capacity);
+  const bool full = characteristic->getLength() == MAX_MESSAGE_BYTES;
   characteristic->setValue(current.data(), current.size());
+  return full;
 }
 
 // op and path are client text: printable ASCII only and cut short, so a
@@ -873,6 +891,7 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
   // within the first refreshes, and reserving them costs about 0.5 KB each.
   memset(responseFrame_.bytes, ' ', MAX_MESSAGE_BYTES);
   const auto *filler = reinterpret_cast<const uint8_t *>(responseFrame_.bytes);
+  bool roomForAll = true;
   for (NimBLECharacteristic *characteristic :
        {protocolInfoCharacteristic_, deviceNameCharacteristic_,
         deviceIdentityCharacteristic_, eventCharacteristic_,
@@ -880,7 +899,12 @@ bool Server::begin(NimBLEServer *server, const Config &config) {
         surfaces_[static_cast<size_t>(Surface::Essential)],
         streamCharacteristic_, otaControlCharacteristic_,
         otaStatusCharacteristic_})
-    reserveValueCapacity(characteristic, filler);
+    roomForAll = reserveValueCapacity(characteristic, filler) && roomForAll;
+  if (roomForAll)
+    valueRoom_ = MAX_MESSAGE_BYTES;
+  else
+    Serial.println("[RAD BLE] warning: values did not get their full size; a "
+                   "read during a refresh can be incomplete");
 
   const auto critical = ble_npl_hw_enter_critical();
   accepting_ = true;
@@ -1059,14 +1083,14 @@ void Server::refreshDeviceNameCharacteristics(bool notify) {
   }
   ble_npl_hw_exit_critical(critical);
   if (deviceNameCharacteristic_ != nullptr) {
-    deviceNameCharacteristic_->setValue(nameValue.c_str());
+    renewValue(deviceNameCharacteristic_, nameValue);
     if (notify)
       deviceNameCharacteristic_->notify();
   }
   if (protocolInfoCharacteristic_ != nullptr)
-    protocolInfoCharacteristic_->setValue(protocolInfoJson().c_str());
+    renewValue(protocolInfoCharacteristic_, protocolInfoJson());
   if (deviceIdentityCharacteristic_ != nullptr)
-    deviceIdentityCharacteristic_->setValue(deviceIdentityJson().c_str());
+    renewValue(deviceIdentityCharacteristic_, deviceIdentityJson());
 }
 
 void Server::restoreReadableValue(uint8_t kind,
@@ -1074,7 +1098,7 @@ void Server::restoreReadableValue(uint8_t kind,
   if (characteristic == nullptr)
     return;
   if (kind == QUEUE_OTA_CONTROL && characteristic == otaControlCharacteristic_) {
-    characteristic->setValue(otaControlValue_.c_str());
+    renewValue(characteristic, otaControlValue_);
     return;
   }
   if (kind != QUEUE_DEVICE_NAME || characteristic != deviceNameCharacteristic_)
@@ -1085,7 +1109,7 @@ void Server::restoreReadableValue(uint8_t kind,
   memcpy(value, deviceNameValue_, length);
   ble_npl_hw_exit_critical(critical);
   if (length > 0)
-    characteristic->setValue(value, length);
+    renewValue(characteristic, value, length);
 }
 
 // Replaces the name in the advertising data instead of appending another
@@ -2671,7 +2695,8 @@ void Server::resetResponseValue() {
       R"({"v":1,"id":0,"stage":"completed","ok":true,"result":{"ready":true}})";
   responseValueConnection_ = BLE_HS_CONN_HANDLE_NONE;
   if (responseCharacteristic_ != nullptr)
-    responseCharacteristic_->setValue(ready);
+    renewValue(responseCharacteristic_,
+               reinterpret_cast<const uint8_t *>(ready), sizeof(ready) - 1);
 }
 
 void Server::onStateSubscribe(uint16_t connectionHandle, uint16_t subValue) {
@@ -2712,10 +2737,38 @@ void Server::publishStateNotification(const String &payload) {
                              payload.length(), handle);
 }
 
+// Stores a value clients may be reading at this moment. After begin(), use
+// this or value::renew for every value; never NimBLE's own setValue (see
+// RadBleValue.h).
+void Server::renewValue(NimBLECharacteristic *characteristic,
+                        const uint8_t *data, size_t length) {
+  value::renew<ValueLock>(*characteristic, data, length, valueRoom_);
+}
+
+void Server::renewValue(NimBLECharacteristic *characteristic,
+                        const String &text) {
+  renewValue(characteristic, reinterpret_cast<const uint8_t *>(text.c_str()),
+             text.length());
+}
+
+// A text longer than a message can't be stored or sent, so clients keep the
+// one before. The log says so, because nothing else does.
+bool Server::fitsMessage(size_t slot, const char *name, size_t length) {
+  if (length <= MAX_MESSAGE_BYTES)
+    return true;
+  if (oversizeLog_.newLongest(slot, length))
+    Serial.printf("[RAD BLE] warning: %s not sent, %u bytes are more than the "
+                  "%u of a message\n",
+                  name, static_cast<unsigned>(length),
+                  static_cast<unsigned>(MAX_MESSAGE_BYTES));
+  return false;
+}
+
 void Server::publishEvent(const String &eventJson) {
-  if (eventCharacteristic_ == nullptr)
+  if (eventCharacteristic_ == nullptr ||
+      !fitsMessage(EVENT_LOG_SLOT, "event", eventJson.length()))
     return;
-  eventCharacteristic_->setValue(eventJson.c_str());
+  renewValue(eventCharacteristic_, eventJson);
   eventCharacteristic_->notify();
   if (VERBOSE_LOG)
     Serial.printf("[RAD BLE] event %s\n", eventJson.c_str());
@@ -2725,14 +2778,15 @@ void Server::publishStream(const uint8_t *data, size_t length) {
   if (streamCharacteristic_ == nullptr || data == nullptr ||
       length > MAX_MESSAGE_BYTES)
     return;
-  streamCharacteristic_->setValue(data, length);
+  renewValue(streamCharacteristic_, data, length);
   streamCharacteristic_->notify();
 }
 
 void Server::publishOtaStatus(const String &statusJson) {
-  if (otaStatusCharacteristic_ == nullptr)
+  if (otaStatusCharacteristic_ == nullptr ||
+      !fitsMessage(OTA_STATUS_LOG_SLOT, "ota status", statusJson.length()))
     return;
-  otaStatusCharacteristic_->setValue(statusJson.c_str());
+  renewValue(otaStatusCharacteristic_, statusJson);
   otaStatusCharacteristic_->notify();
   // Status text is built by this library (no client text, no resume key).
   // Per-frame progress is left out: one line per 480-byte frame keeps the
@@ -2755,13 +2809,16 @@ void Server::refreshSnapshots() {
       refreshState(characteristic, deviceValue);
       continue;
     }
-    if (deviceValue.length() > MAX_MESSAGE_BYTES)
+    if (!fitsMessage(index, surfaceName(static_cast<Surface>(index)),
+                     deviceValue.length()))
       continue;
     const auto previous = characteristic->getValue();
     if (previous.size() == deviceValue.length() &&
         memcmp(previous.data(), deviceValue.c_str(), deviceValue.length()) == 0)
       continue;
-    characteristic->setValue(deviceValue.c_str());
+    value::renew<ValueLock>(
+        *characteristic, reinterpret_cast<const uint8_t *>(deviceValue.c_str()),
+        deviceValue.length(), previous.capacity());
     if (server_ != nullptr && server_->getConnectedCount() > 0 &&
         characteristic->getHandle() != 0)
       characteristic->notify();
@@ -2779,7 +2836,8 @@ void Server::refreshSnapshots() {
         const uint8_t level = static_cast<uint8_t>(percent);
         const auto prior = batteryCharacteristic_->getValue();
         if (prior.size() != 1 || prior[0] != level) {
-          batteryCharacteristic_->setValue(&level, 1);
+          value::renew<ValueLock>(*batteryCharacteristic_, &level, 1,
+                                  prior.capacity());
           if (server_ != nullptr && server_->getConnectedCount() > 0 &&
               batteryCharacteristic_->getHandle() != 0)
             batteryCharacteristic_->notify();
@@ -2833,15 +2891,16 @@ void Server::refreshState(NimBLECharacteristic *characteristic,
   if (!stateRefresh_.due(millis(), changed, leased, readHash))
     return;
 
+  constexpr size_t slot = static_cast<size_t>(Surface::State);
   const String value = stateSnapshotJson(deviceValue);
-  if (value.length() > MAX_MESSAGE_BYTES)
+  if (!fitsMessage(slot, "state", value.length()))
     return;
   if (separateRead) {
     readState = stateSnapshotJson(readState);
-    if (readState.length() > MAX_MESSAGE_BYTES)
+    if (!fitsMessage(slot, "state", readState.length()))
       return;
   }
-  characteristic->setValue(separateRead ? readState.c_str() : value.c_str());
+  renewValue(characteristic, separateRead ? readState : value);
   if (server_ == nullptr || server_->getConnectedCount() == 0 ||
       characteristic->getHandle() == 0)
     return;
@@ -2874,7 +2933,8 @@ void Server::publishScheduledStream() {
   writeU32(frame + 12, millis());
   writeU32(frame + 16, streamDropped_);
   memcpy(frame + STREAM_HEADER_BYTES, sample.c_str(), sample.length());
-  streamCharacteristic_->setValue(frame, STREAM_HEADER_BYTES + sample.length());
+  renewValue(streamCharacteristic_, frame,
+             STREAM_HEADER_BYTES + sample.length());
   if (!streamCharacteristic_->notify())
     ++streamDropped_;
 }
@@ -3065,7 +3125,7 @@ void Server::sendSerialized(uint16_t connectionHandle, response::Text payload,
   if (confidential) {
     resetResponseValue();
   } else {
-    responseCharacteristic_->setValue(bytes, payload.size);
+    renewValue(responseCharacteristic_, bytes, payload.size);
     responseValueConnection_ = connectionHandle;
   }
   // NimBLE permits only one outstanding indication per connection. A

@@ -253,10 +253,18 @@ struct Received {
 inline std::vector<Received> answers;
 inline std::vector<std::string> notifications;
 
+// NimBLE's lock, and the values stored without it while a client was connected:
+// a read at that moment can find them half written.
+inline int lockDepth = 0;
+inline std::vector<std::string> storedWithoutLock;
+
 } // namespace host
 
-inline uint32_t ble_npl_hw_enter_critical() { return 0; }
-inline void ble_npl_hw_exit_critical(uint32_t) {}
+inline uint32_t ble_npl_hw_enter_critical() {
+  ++host::lockDepth;
+  return 0;
+}
+inline void ble_npl_hw_exit_critical(uint32_t) { --host::lockDepth; }
 extern "C" inline void ble_gatts_set_clt_cfg_perm_flags(uint8_t) {}
 struct ble_hs_cfg_type { unsigned sm_sc_only; };
 inline ble_hs_cfg_type ble_hs_cfg;
@@ -294,16 +302,19 @@ private:
 
 class NimBLEAttValue {
 public:
-  explicit NimBLEAttValue(std::string value) : value_(std::move(value)) {}
+  NimBLEAttValue(std::string value, size_t capacity)
+      : value_(std::move(value)), capacity_(capacity) {}
   const uint8_t *data() const {
     return reinterpret_cast<const uint8_t *>(value_.data());
   }
   size_t size() const { return value_.size(); }
   size_t max_size() const { return 512; }
+  size_t capacity() const { return capacity_; }
   uint8_t operator[](size_t index) const { return data()[index]; }
 
 private:
   std::string value_;
+  size_t capacity_;
 };
 
 class NimBLECharacteristic;
@@ -322,11 +333,11 @@ public:
     callbacks_.reset(callbacks);
   }
   void setValue(const uint8_t *data, size_t length) {
-    value_.assign(reinterpret_cast<const char *>(data), length);
+    store({reinterpret_cast<const char *>(data), length});
   }
-  void setValue(const char *text) { value_ = text; }
-  void setValue(const String &text) { value_ = text.c_str(); }
-  NimBLEAttValue getValue() const { return NimBLEAttValue(value_); }
+  void setValue(const char *text) { store(text); }
+  void setValue(const String &text) { store(text.c_str()); }
+  NimBLEAttValue getValue() const { return {value_, capacity_}; }
   size_t getLength() const { return value_.size(); }
 
   bool indicate(const uint8_t *data, size_t length, uint16_t connection) {
@@ -353,8 +364,20 @@ public:
   }
 
 private:
+  // As NimBLEAttValue: empties itself first, and stays empty when the text is
+  // longer than 512 bytes.
+  void store(const std::string &value) {
+    if (host::lockDepth == 0 && !host::clients.empty())
+      host::storedWithoutLock.push_back(value);
+    value_.clear();
+    if (value.size() > 512) return;
+    value_ = value;
+    capacity_ = std::max(capacity_, value.size());
+  }
+
   uint32_t properties_;
   std::string value_;
+  size_t capacity_ = 20;
   std::unique_ptr<NimBLECharacteristicCallbacks> callbacks_;
 };
 
@@ -426,10 +449,10 @@ public:
 
 class Preferences {
 public:
-  bool begin(const char *, bool) { return false; }
+  bool begin(const char *, bool readOnly) { return !readOnly; }
   void end() {}
   String getString(const char *, const String &fallback) { return fallback; }
-  size_t putString(const char *, const String &) { return 0; }
+  size_t putString(const char *, const String &value) { return value.length(); }
 };
 
 using esp_err_t = int;
