@@ -90,6 +90,17 @@ never replaces the stored read value. Other asynchronous writers must not put
 partial JSON or command acknowledgments in that characteristic. Products that
 leave `readSnapshotHandler` unset retain the existing behavior.
 
+The server renews every value in one step: an answer holds the text before or
+the new one, never an empty or a half-written one. NimBLE's own `setValue`
+does not do that, so a product must not call it on a RAD BLE characteristic
+from its own tasks while clients are connected. A client whose MTU is too
+small for the whole text reads it in parts, and each part comes from the value
+of that moment.
+
+A text longer than `maxMessageBytes` (509) is neither stored nor sent, and
+clients keep the one before. The log then says `[RAD BLE] warning: state not
+sent, N bytes are more than the 509 of a message`, once per new longest text.
+
 Device handlers (`target.set`, `input.emit`, setting writes) run on the
 `rad-ble-v1` server task. Its stack is 12288 bytes unless `.taskStackBytes`
 is set. A product whose handlers run state machine transitions, display or
@@ -178,8 +189,9 @@ refuse it. A development build profile may define
 `RADBLE_ALLOW_UNSIGNED_OTA=1` to install an image sent without provenance;
 never set it in a staging or production profile.
 
-Request envelope parsing lives in `src/RadBleRequest.h` and release
-verification in `src/RadBleOtaProvenance.h`; both have host tests in
+Request envelope parsing lives in `src/RadBleRequest.h`, the renewal of values
+in `src/RadBleValue.h` and release verification in
+`src/RadBleOtaProvenance.h`; all have host tests in
 `tests/native` (the provenance suite links OpenSSL). Run them with `ARDUINOJSON_INCLUDE=<dir with ArduinoJson.h>
 python3 -m unittest discover -s tests`; CI downloads the header and checks its
 SHA-256 (`.github/ci/fetch-arduinojson.sh`).
