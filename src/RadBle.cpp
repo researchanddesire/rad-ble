@@ -400,8 +400,8 @@ bool persistDeviceName(const String &name) {
 struct Server::QueueMessage {
   uint32_t session;
   uint8_t kind;
-  // Sent by the lease holder before its lease ran out.
-  bool inLease;
+  // About the lease, sent by its holder before it ran out (see leaseHeld()).
+  bool leaseRequest;
   uint16_t connectionHandle;
   uint16_t length;
   uint8_t data[MAX_MESSAGE_BYTES];
@@ -1198,8 +1198,9 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
   const size_t connections =
       server_ == nullptr ? 1 : server_->getConnectedCount();
   const bool leaseHolder = connectionHandle == leaseOwner_;
-  const bool inLease =
-      leaseHolder && !deadlinePassed(millis(), leaseExpiresAt_);
+  const bool leaseRequest =
+      leaseHolder && !deadlinePassed(millis(), leaseExpiresAt_) &&
+      kind != QUEUE_OTA_DATA && isLeaseRequest(data, length);
   auto critical = ble_npl_hw_enter_critical();
   if (!accepting_ || queue_ == nullptr) {
     ble_npl_hw_exit_critical(critical);
@@ -1219,9 +1220,9 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
                          overflowFree, queueDepth_);
   if (route == guard::Route::Drop)
     --enqueueInFlight_;
-  const bool counted = inLease && route == guard::Route::Main;
+  const bool counted = leaseRequest && route == guard::Route::Main;
   if (counted)
-    ++requestsInLease_;
+    ++leaseRequests_;
   ble_npl_hw_exit_critical(critical);
   if (route == guard::Route::Drop)
     return false;
@@ -1232,7 +1233,7 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
     QueueMessage message{};
     message.session = session;
     message.kind = kind;
-    message.inLease = counted;
+    message.leaseRequest = counted;
     message.connectionHandle = connectionHandle;
     message.length = static_cast<uint16_t>(length);
     memcpy(message.data, data, length);
@@ -1246,7 +1247,7 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
   if (queued)
     wakeTask();
   else if (counted)
-    finishRequestInLease();
+    finishLeaseRequest();
   critical = ble_npl_hw_enter_critical();
   if (!queued)
     queueShares_.release(connectionHandle, route);
@@ -1306,8 +1307,8 @@ void Server::taskLoop() {
       processControl();
       handled = true;
       if (message.session != responseSession(message.connectionHandle)) {
-        if (message.inLease)
-          finishRequestInLease();
+        if (message.leaseRequest)
+          finishLeaseRequest();
         continue;
       }
       currentResponseSession_ = message.session;
@@ -1315,8 +1316,8 @@ void Server::taskLoop() {
       // product's stop needs the stack that handling one takes.
       expireLease();
       dispatch(message);
-      if (message.inLease)
-        finishRequestInLease();
+      if (message.leaseRequest)
+        finishLeaseRequest();
       // Lease expiry, OTA resume expiry and snapshots must not wait for the
       // queue to drain: a busy queue would otherwise hold outputs past the
       // lease TTL.
@@ -2562,17 +2563,18 @@ Result Server::handleWifi(JsonObjectConst request) {
   return Result::success(R"({"requested":true})");
 }
 
-// A lease past its end stays until the requests its holder sent in time have
-// had their turn. A renewal among them counts, however long the request before
-// it took. What arrives after the end doesn't count, so this always ends.
+// A lease past its end stays until the renewal its holder sent in time has had
+// its turn, however long the requests before it take. So does a lease its
+// holder gives back in time. No other request holds up the end: a client that
+// went quiet can't put off its stop with the requests it left behind.
 bool Server::leaseHeld() const {
   return leaseOwner_ != 0xffff &&
-         (requestsInLease_ != 0 || !deadlinePassed(millis(), leaseExpiresAt_));
+         (leaseRequests_ != 0 || !deadlinePassed(millis(), leaseExpiresAt_));
 }
 
-void Server::finishRequestInLease() {
+void Server::finishLeaseRequest() {
   const auto critical = ble_npl_hw_enter_critical();
-  --requestsInLease_;
+  --leaseRequests_;
   ble_npl_hw_exit_critical(critical);
 }
 

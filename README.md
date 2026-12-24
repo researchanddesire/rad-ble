@@ -111,10 +111,12 @@ and the lease holder's queued requests are handled before other clients'.
 A client that stops confirming indications gets one delivery attempt per
 response until it confirms again, so it cannot hold the server task for long.
 
-Lease expiry is checked between all requests. A request that the holder sent
-before the end still counts, however long it waited: the lease ends after the
-last of them, so a renewal behind a slow request keeps it. A request that
-arrives after the end is too late, so only a renewal makes a lease longer.
+Lease expiry is checked between all requests. A renewal that the holder sent
+before the end still counts, however long it waited behind slower requests:
+the lease stays until the renewal has had its turn. The same goes for a
+`control.release` or a new `control.acquire` from the holder. No other request
+holds up the end: the request that is running is finished, and what the holder
+left in the queue behind it is refused with `lease_required`.
 
 Serial logging is terse by default: one `request` line (operation and path,
 printable ASCII, cut at 48 characters) and one `terminal` line per request,

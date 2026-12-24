@@ -489,9 +489,10 @@ void testRenewalBehindLongRequest() {
   EXPECT(device.expiryStops == std::vector<uint16_t>({PHONE}));
 }
 
-// Every request that arrived in time gets its turn, but only a renewal keeps the
-// lease, and a renewal that arrives after the end is too late.
-void testOnlyRenewalInTimeKeepsTheLease() {
+// No other request holds up the end: a client that went quiet can't put off its
+// stop with the requests it left behind. A renewal that arrives after the end is
+// too late.
+void testOnlyRenewalInTimeHoldsUpTheEnd() {
   Device device;
   const std::string lease =
       Device::leaseField(device.send(PHONE, Device::acquisition(3, STOP_ON_EXPIRY)));
@@ -501,11 +502,32 @@ void testOnlyRenewalInTimeKeepsTheLease() {
     late = device.write(PHONE, RENEWAL + lease);
   };
   device.write(PHONE, STROKE + lease);
-  const uint32_t inTime = device.write(PHONE, STROKE + lease);
+  std::vector<uint32_t> waiting;
+  for (int request = 0; request < 8; ++request)
+    waiting.push_back(device.write(PHONE, STROKE + lease));
   host::runServerTask();
-  EXPECT_CODE(device.answerTo(PHONE, inTime), "ok");
+  EXPECT(device.handled.size() == 1);
+  for (const uint32_t id : waiting)
+    EXPECT_CODE(device.answerTo(PHONE, id), "lease_required");
   EXPECT_CODE(device.answerTo(PHONE, late), "lease_required");
   EXPECT(device.expiryStops == std::vector<uint16_t>({PHONE}));
+}
+
+// A lease that its holder gave back in time, or took anew, stops nothing either.
+void testDecisionBehindLongRequest() {
+  for (const bool givesBack : {true, false}) {
+    Device device;
+    const std::string lease =
+        Device::leaseField(device.send(PHONE, Device::acquisition(3, STOP_ON_EXPIRY)));
+    device.meanwhile = [] { host::nowMs += 3500; };
+    device.write(PHONE, STROKE + lease);
+    const uint32_t decision = device.write(
+        PHONE, givesBack ? R"("op":"control.release",)" + lease : Device::acquisition(3));
+    host::runServerTask();
+    EXPECT_CODE(device.answerTo(PHONE, decision), "ok");
+    device.wait(3000);
+    EXPECT(device.expiryStops.empty());
+  }
 }
 
 // Another client can't take over a lease whose renewal is still waiting.
@@ -526,11 +548,11 @@ void testTakeoverWaitsForTheRenewal() {
   EXPECT(device.expiryStops.empty());
 }
 
-// The holder goes while its long request runs, with or without another one
+// The holder goes while its long request runs, with or without a renewal
 // waiting, and a new client gets its connection handle. The old lease neither
 // stops the new client's motion nor lengthens its lease.
 void testNewClientOnTheSameHandle() {
-  for (const bool another : {false, true}) {
+  for (const bool renews : {false, true}) {
     Device device;
     const std::string lease =
         Device::leaseField(device.send(PHONE, Device::acquisition(3, STOP_ON_EXPIRY)));
@@ -540,7 +562,7 @@ void testNewClientOnTheSameHandle() {
       device.connect(PHONE);
     };
     device.write(PHONE, STROKE + lease);
-    if (another) device.write(PHONE, STROKE + lease);
+    if (renews) device.write(PHONE, RENEWAL + lease);
     host::runServerTask();
     EXPECT(device.handled.size() == 1 && device.expiryStops.empty());
 
@@ -550,14 +572,16 @@ void testNewClientOnTheSameHandle() {
   }
 }
 
-// A request that was not queued never gets a turn, so it doesn't keep a lease.
-void testRequestsWithoutRoom() {
+// A renewal that was not queued never gets a turn, so it doesn't keep a lease.
+void testRenewalsWithoutRoom() {
   Device device;
   const std::string lease =
       Device::leaseField(device.send(PHONE, Device::acquisition(3, STOP_ON_EXPIRY)));
-  for (int request = 0; request < 40; ++request) device.write(PHONE, STROKE + lease);
+  for (int request = 0; request < 16; ++request) device.write(PHONE, STROKE + lease);
+  // 16 of these are answered "busy", the last 8 are dropped.
+  for (int request = 0; request < 24; ++request) device.write(PHONE, RENEWAL + lease);
   host::runServerTask();
-  EXPECT(device.handled.size() == 16); // of the others, 16 were answered "busy"
+  EXPECT(device.handled.size() == 16);
   device.wait(3000);
   EXPECT(device.expiryStops == std::vector<uint16_t>({PHONE}));
 
@@ -572,7 +596,7 @@ void testRequestsWithoutRoom() {
     device.connect(5);
     device.write(5, Device::acquisition(3, STOP_ON_EXPIRY));
     device.connect(PHONE);
-    device.write(PHONE, STROKE + lease);
+    device.write(PHONE, RENEWAL + lease);
   };
   device.send(REMOTE, SPEED_ZERO);
   device.wait(3000);
@@ -615,10 +639,11 @@ int main() {
   testOtherLeaseEndsDoNotStop();
   testTakeoverAfterExpiry();
   testRenewalBehindLongRequest();
-  testOnlyRenewalInTimeKeepsTheLease();
+  testOnlyRenewalInTimeHoldsUpTheEnd();
+  testDecisionBehindLongRequest();
   testTakeoverWaitsForTheRenewal();
   testNewClientOnTheSameHandle();
-  testRequestsWithoutRoom();
+  testRenewalsWithoutRoom();
   testUnknownExpiryIsNotRepeated();
   testProductWithoutExpiryStop();
   if (failures != 0) {
