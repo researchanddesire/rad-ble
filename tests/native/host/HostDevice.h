@@ -147,7 +147,9 @@ struct Task {
 };
 inline Task serverTask;
 
+// Does nothing while the server task is busy with a request.
 inline void runServerTask() {
+  if (serverTask.running) return;
   serverTask.running = true;
   try {
     serverTask.run(serverTask.parameter);
@@ -209,7 +211,7 @@ inline void vTaskDelete(TaskHandle_t) { throw host::Asleep{}; }
 // While another task waits, the server task runs.
 inline void vTaskDelay(TickType_t ticks) {
   host::nowMs += ticks;
-  if (!host::serverTask.running) host::runServerTask();
+  host::runServerTask();
 }
 inline TaskHandle_t xTaskGetCurrentTaskHandle() { return nullptr; }
 inline UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t) { return 8192; }

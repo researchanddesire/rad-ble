@@ -400,6 +400,8 @@ bool persistDeviceName(const String &name) {
 struct Server::QueueMessage {
   uint32_t session;
   uint8_t kind;
+  // Sent by the lease holder before its lease ran out.
+  bool inLease;
   uint16_t connectionHandle;
   uint16_t length;
   uint8_t data[MAX_MESSAGE_BYTES];
@@ -1196,6 +1198,8 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
   const size_t connections =
       server_ == nullptr ? 1 : server_->getConnectedCount();
   const bool leaseHolder = connectionHandle == leaseOwner_;
+  const bool inLease =
+      leaseHolder && !deadlinePassed(millis(), leaseExpiresAt_);
   auto critical = ble_npl_hw_enter_critical();
   if (!accepting_ || queue_ == nullptr) {
     ble_npl_hw_exit_critical(critical);
@@ -1215,6 +1219,9 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
                          overflowFree, queueDepth_);
   if (route == guard::Route::Drop)
     --enqueueInFlight_;
+  const bool counted = inLease && route == guard::Route::Main;
+  if (counted)
+    ++requestsInLease_;
   ble_npl_hw_exit_critical(critical);
   if (route == guard::Route::Drop)
     return false;
@@ -1225,6 +1232,7 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
     QueueMessage message{};
     message.session = session;
     message.kind = kind;
+    message.inLease = counted;
     message.connectionHandle = connectionHandle;
     message.length = static_cast<uint16_t>(length);
     memcpy(message.data, data, length);
@@ -1237,6 +1245,8 @@ bool Server::enqueue(uint8_t kind, uint16_t connectionHandle,
   }
   if (queued)
     wakeTask();
+  else if (counted)
+    finishRequestInLease();
   critical = ble_npl_hw_enter_critical();
   if (!queued)
     queueShares_.release(connectionHandle, route);
@@ -1295,10 +1305,18 @@ void Server::taskLoop() {
       // A disconnect that happened before this message is applied first.
       processControl();
       handled = true;
-      if (message.session != responseSession(message.connectionHandle))
+      if (message.session != responseSession(message.connectionHandle)) {
+        if (message.inLease)
+          finishRequestInLease();
         continue;
+      }
       currentResponseSession_ = message.session;
+      // A lease ends here or in runTimers(), never inside a request: the
+      // product's stop needs the stack that handling one takes.
+      expireLease();
       dispatch(message);
+      if (message.inLease)
+        finishRequestInLease();
       // Lease expiry, OTA resume expiry and snapshots must not wait for the
       // queue to drain: a busy queue would otherwise hold outputs past the
       // lease TTL.
@@ -1348,6 +1366,9 @@ void Server::taskLoop() {
 }
 
 void Server::runTimers() {
+  // A holder that went takes its lease along. Another client may have its
+  // connection handle by now, and the old lease must not stop that one.
+  processControl();
   expireLease();
   expireOtaResume();
   // onDisconnect only drops the owner; free the staged documents here, on
@@ -1527,13 +1548,13 @@ Server::handleBuiltInRequest(uint16_t connection, uint32_t id,
                 "Renew the existing lease while OTA is active", "{}", "", "");
       return true;
     }
-    if (leaseOwner_ != 0xffff && leaseOwner_ != connection &&
-        !deadlinePassed(now, leaseExpiresAt_)) {
+    // Also when that lease ran out just now: taskLoop() ends it first, with
+    // its stop.
+    if (leaseOwner_ != 0xffff && leaseOwner_ != connection) {
       sendStage(connection, id, "failed", false, "lease_conflict",
                 "Another client owns the control lease", "{}", "", "");
       return true;
     }
-    expireLease();
     uint32_t ttlSeconds = document["args"]["ttl"] | 10U;
     ttlSeconds = constrain(ttlSeconds, 1U, 30U);
     const char *onExpiry = document["args"]["onExpiry"] | "";
@@ -1907,8 +1928,7 @@ void Server::dispatchOtaData(const QueueMessage &message) {
   Result result;
   if (config_.callbacks.otaDataHandler != nullptr) {
     // A product's own OTA transfer gets frames only from the lease holder.
-    if (message.connectionHandle != leaseOwner_ ||
-        deadlinePassed(millis(), leaseExpiresAt_))
+    if (message.connectionHandle != leaseOwner_ || !leaseHeld())
       result = Result::failure("lease_required",
                                "Hold the control lease to send OTA data");
     else
@@ -2542,13 +2562,27 @@ Result Server::handleWifi(JsonObjectConst request) {
   return Result::success(R"({"requested":true})");
 }
 
+// A lease past its end stays until the requests its holder sent in time have
+// had their turn. A renewal among them counts, however long the request before
+// it took. What arrives after the end doesn't count, so this always ends.
+bool Server::leaseHeld() const {
+  return leaseOwner_ != 0xffff &&
+         (requestsInLease_ != 0 || !deadlinePassed(millis(), leaseExpiresAt_));
+}
+
+void Server::finishRequestInLease() {
+  const auto critical = ble_npl_hw_enter_critical();
+  --requestsInLease_;
+  ble_npl_hw_exit_critical(critical);
+}
+
 bool Server::hasValidLease(uint16_t connectionHandle, uint32_t token) const {
   return leaseOwner_ == connectionHandle && token != 0 &&
-         token == leaseToken_ && !deadlinePassed(millis(), leaseExpiresAt_);
+         token == leaseToken_ && leaseHeld();
 }
 
 void Server::expireLease() {
-  if (leaseOwner_ != 0xffff && deadlinePassed(millis(), leaseExpiresAt_)) {
+  if (leaseOwner_ != 0xffff && !leaseHeld()) {
     if (otaActive_ && otaOwner_ == leaseOwner_)
       abortOta("lease_expired", "The OTA control lease expired");
     streamActive_ = false;
@@ -2813,9 +2847,7 @@ void Server::refreshState(NimBLECharacteristic *characteristic,
   }
   const uint32_t readHash =
       guard::textHash(readState.c_str(), readState.length());
-  const bool leased =
-      leaseOwner_ != 0xffff && !deadlinePassed(millis(), leaseExpiresAt_);
-  if (!stateRefresh_.due(millis(), changed, leased, readHash))
+  if (!stateRefresh_.due(millis(), changed, leaseHeld(), readHash))
     return;
 
   const String value = stateSnapshotJson(deviceValue);
@@ -2883,10 +2915,12 @@ String Server::stateSnapshotJson(const String &deviceSnapshot) {
   // Whether a lease is held, not by which connection: state goes to every
   // subscriber.
   JsonObject lease = output["lease"].to<JsonObject>();
-  lease["active"] =
-      leaseOwner_ != 0xffff && !deadlinePassed(millis(), leaseExpiresAt_);
-  if (lease["active"].as<bool>())
-    lease["expiresInMs"] = leaseExpiresAt_ - millis();
+  lease["active"] = leaseHeld();
+  if (lease["active"].as<bool>()) {
+    const uint32_t now = millis();
+    lease["expiresInMs"] =
+        deadlinePassed(now, leaseExpiresAt_) ? 0U : leaseExpiresAt_ - now;
+  }
   String value;
   serializeJson(output, value);
   return value;

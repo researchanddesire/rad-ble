@@ -108,9 +108,13 @@ of the same depth keeps what that answer needs (12 bytes each). With one
 client connected both are first come, first served. With several, a client that does not hold the control lease may
 fill at most half of each queue, the lease holder keeps the last free slot,
 and the lease holder's queued requests are handled before other clients'.
-Lease expiry is checked after every request, and a client that stops
-confirming indications gets one delivery attempt per response until it
-confirms again, so neither can hold the server task for long.
+A client that stops confirming indications gets one delivery attempt per
+response until it confirms again, so it cannot hold the server task for long.
+
+Lease expiry is checked between all requests. A request that the holder sent
+before the end still counts, however long it waited: the lease ends after the
+last of them, so a renewal behind a slow request keeps it. A request that
+arrives after the end is too late, so only a renewal makes a lease longer.
 
 Serial logging is terse by default: one `request` line (operation and path,
 printable ASCII, cut at 48 characters) and one `terminal` line per request,
@@ -167,7 +171,8 @@ When this lease runs out, `Callbacks::leaseStopHandler` stops the motion as the
 product does when that client's connection drops. `control.renew` keeps the
 setting, and `control.release` stops nothing by itself. The answer repeats
 `"onExpiry":"stop"` only when the device will do it: a product without the
-handler and older firmware leave it out.
+handler and older firmware leave it out. The handler runs on the server task,
+never while a request is handled.
 
 ## Direct OTA
 

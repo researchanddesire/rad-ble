@@ -123,7 +123,7 @@ using OtaSafetyHandler = Result (*)(bool starting, const char *component,
 using LeaseReleaseHandler = void (*)(void *context);
 // The lease of a client that took it with "onExpiry":"stop" ran out: stop the
 // motion as when that client's connection drops. Runs on the server task, once
-// per lease, after leaseReleaseHandler.
+// per lease, after leaseReleaseHandler and never while a request is handled.
 using LeaseStopHandler = void (*)(uint16_t connection, void *context);
 using StreamSafetyHandler = Result (*)(const char *path, uint16_t rateHz,
                                        void *context);
@@ -372,7 +372,9 @@ private:
   void refreshState(NimBLECharacteristic *characteristic,
                     const String &deviceValue);
   void publishScheduledStream();
+  bool leaseHeld() const;
   void expireLease();
+  void finishRequestInLease();
   void releaseLeaseOutputs();
   void expireOtaResume();
 
@@ -444,6 +446,10 @@ private:
   uint32_t leaseToken_ = 0;
   uint32_t leaseExpiresAt_ = 0;
   bool leaseStopsOnExpiry_ = false;
+  // Requests of the lease holder that arrived before its lease ran out and
+  // still wait or are being handled (see leaseHeld()). Changed, like
+  // queueShares_, in the NimBLE critical section.
+  uint16_t requestsInLease_ = 0;
   static constexpr size_t RESPONSE_CACHE_SIZE = 4;
   response::Sessions<MYNEWT_VAL(BLE_MAX_CONNECTIONS)> responseSessions_;
   uint32_t currentResponseSession_ = 0;
