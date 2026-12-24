@@ -70,6 +70,11 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 };
 ```
 
+NimBLE stops advertising when a client connects, so this server takes one
+client at a time. A product that several clients use together also starts
+advertising in `onConnect` while it has room for another connection. It should
+run `Security::Paired`: anyone nearby can join an open server.
+
 `leaseReleaseHandler` must be safe to call more than once and from two tasks.
 When the lease holder disconnects it runs on the NimBLE host task straight
 away, so outputs stop even if the server task is busy, and again on the server
@@ -103,9 +108,15 @@ of the same depth keeps what that answer needs (12 bytes each). With one
 client connected both are first come, first served. With several, a client that does not hold the control lease may
 fill at most half of each queue, the lease holder keeps the last free slot,
 and the lease holder's queued requests are handled before other clients'.
-Lease expiry is checked after every request, and a client that stops
-confirming indications gets one delivery attempt per response until it
-confirms again, so neither can hold the server task for long.
+A client that stops confirming indications gets one delivery attempt per
+response until it confirms again, so it cannot hold the server task for long.
+
+Lease expiry is checked between all requests. A renewal that the holder sent
+before the end still counts, however long it waited behind slower requests:
+the lease stays until the renewal has had its turn. The same goes for a
+`control.release` or a new `control.acquire` from the holder. No other request
+holds up the end: the request that is running is finished, and what the holder
+left in the queue behind it is refused with `lease_required`.
 
 Serial logging is terse by default: one `request` line (operation and path,
 printable ASCII, cut at 48 characters) and one `terminal` line per request,
@@ -123,6 +134,47 @@ itself.
 Inside a request callback, `server.currentRequestConnection()` returns the
 connection handle that sent the request, for example to track which central
 last commanded motion. Outside a request it is `BLE_HS_CONN_HANDLE_NONE`.
+
+### Stopping without the lease
+
+Two requests stop a machine for every connected client, also while another
+client holds the control lease:
+
+```json
+{"v":1,"id":7,"op":"target.set","path":"target.emergencyStop"}
+{"v":1,"id":8,"op":"setting.write","path":"motion.speed","args":{"value":0}}
+```
+
+The lease stays with its holder, and every other command still needs it. Only
+the number 0 counts as a speed of zero. A second client can connect only while
+the product still advertises (see `ServerCallbacks` above).
+
+This applies to a product that lists the path as writable. Its
+`target.emergencyStop` must stop the motion whatever the machine is doing,
+homing included; list it without `RESOURCE_LEASE_REQUIRED`. The command handler
+gets the request without a `lease` when the sender does not hold it.
+
+A stop still passes the other checks (pairing in `Security::Paired`, `ifState`,
+`authorizeHandler`) and runs after the lease holder's queued requests. It is
+dropped when its sender disconnects before that. A client that is answered
+`busy` sends it again with a new `id`. Older firmware answers `lease_required`.
+
+### Stopping when the lease runs out
+
+A machine keeps running when the lease of its controller runs out, so that a
+phone in a pocket does not end a session. A client whose machine must not run on
+without it, such as a page that may freeze, says so when it takes the lease:
+
+```json
+{"v":1,"id":9,"op":"control.acquire","args":{"ttl":5,"onExpiry":"stop"}}
+```
+
+When this lease runs out, `Callbacks::leaseStopHandler` stops the motion as the
+product does when that client's connection drops. `control.renew` keeps the
+setting, and `control.release` stops nothing by itself. The answer repeats
+`"onExpiry":"stop"` only when the device will do it: a product without the
+handler and older firmware leave it out. The handler runs on the server task,
+never while a request is handled.
 
 ## Direct OTA
 
@@ -281,7 +333,8 @@ inject 123456 and accept any numeric comparison.
 
 `Callbacks::authorizeHandler` (optional, both modes) runs before every
 operation that needs the control lease, including the server's own Wi-Fi,
-device name, restart and OTA operations. It receives the connection,
+device name, restart and OTA operations, and before a stop sent without it
+(`lease` is then 0). It receives the connection,
 operation, path, lease and whether the link is paired; a failure it returns
 goes back to the client. Products use it to refuse operations by state or to
 ask for consent on the device.
