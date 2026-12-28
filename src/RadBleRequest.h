@@ -76,6 +76,34 @@ inline uint32_t requestId(const uint8_t *data, size_t length) {
   return id;
 }
 
+// The two requests that stop a device's motion: the emergency stop, and a speed
+// of zero. Any connected client may send them, also while another client holds
+// the control lease (README "Stopping without the lease"). Only the number 0 is
+// a speed of zero: nothing, null, false or text is not.
+inline bool requestStopsMotion(JsonVariantConst request) {
+  const char *operation = request["op"] | "";
+  const char *path = request["path"] | "";
+  if (strcmp(operation, "target.set") == 0)
+    return strcmp(path, "target.emergencyStop") == 0;
+  const JsonVariantConst value = request["args"]["value"];
+  return strcmp(operation, "setting.write") == 0 &&
+         strcmp(path, "motion.speed") == 0 && value.is<double>() &&
+         value.as<double>() == 0;
+}
+
+// Whether a request is about the control lease itself (control.renew,
+// control.release, control.acquire), without a JSON document: the NimBLE host
+// task asks it for each request of the lease holder. The text "control. in any
+// other place of a request counts too.
+inline bool isLeaseRequest(const uint8_t *data, size_t length) {
+  static constexpr char PREFIX[] = "\"control.";
+  constexpr size_t size = sizeof(PREFIX) - 1;
+  for (size_t at = 0; at + size <= length; ++at)
+    if (data[at] == '"' && memcmp(data + at, PREFIX, size) == 0)
+      return true;
+  return false;
+}
+
 // Parses `length` bytes (no terminator needed) into `document`, applies the
 // defaults v1 allows, and validates the envelope:
 // - a missing or non-integer `id` becomes `fallbackId`;
