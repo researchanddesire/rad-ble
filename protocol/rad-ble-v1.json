@@ -27,6 +27,10 @@
     "pairing": "LE Secure Connections passkey entry: the device displays a six-digit code, the client types it",
     "openWhenPaired": ["PROTOCOL_INFO", "DEVICE_NAME (read)"]
   },
+  "stopsWithoutLease": [
+    {"op": "target.set", "path": "target.emergencyStop"},
+    {"op": "setting.write", "path": "motion.speed", "args": {"value": 0}}
+  ],
   "standardServices": {
     "deviceInformation": "180a",
     "battery": "180f"
