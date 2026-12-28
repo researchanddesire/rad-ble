@@ -264,9 +264,23 @@ void testTextHash() {
   EXPECT(textHash("ab", 2) != textHash("ba", 2));
 }
 
+void testOversizeLog() {
+  OversizeLog<2> log;
+  EXPECT(log.newLongest(0, 510));
+  EXPECT(!log.newLongest(0, 510));  // the same text at the next refresh
+  EXPECT(!log.newLongest(0, 509));
+  EXPECT(log.newLongest(0, 523));  // a longer one
+  EXPECT(!log.newLongest(0, 510));
+  EXPECT(log.newLongest(1, 510));  // another value has its own line
+  EXPECT(!log.newLongest(2, 600));  // no such value
+  EXPECT(log.newLongest(1, 70000));
+  EXPECT(!log.newLongest(1, 80000));  // counted up to 65535
+}
+
 }  // namespace
 
 int main() {
+  testOversizeLog();
   testSleepUntil();
   testStateRefresh();
   testTextHash();
