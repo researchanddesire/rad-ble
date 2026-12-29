@@ -1,0 +1,470 @@
+{
+  "schemaVersion": 1,
+  "name": "lkbx-owner",
+  "version": 1,
+  "title": "Lockbox owner key and signed Bluetooth commands",
+  "transport": {
+    "manifest": "rad-ble-v1.json",
+    "service": "LKBX",
+    "security": "paired",
+    "note": "Requests and responses are ordinary RAD BLE v1 messages on a paired link. A box whose firmware does not offer this protocol answers unknown_path to a read of owner.claim."
+  },
+  "limits": {
+    "keyBytes": 32,
+    "keyIdBytes": 8,
+    "challengeBytes": 16,
+    "nonceBytes": 16,
+    "signatureBytes": 32,
+    "signatureTailBytes": 53,
+    "claimTimeoutMs": 60000,
+    "claimPauseMs": 60000,
+    "challengeTtlMs": 120000,
+    "nameMaxBytes": 32,
+    "sessionIdMaxChars": 36,
+    "durationMinMs": 60000,
+    "durationMaxMs": 31536000000,
+    "lockedInDurationMaxMs": 604800000,
+    "breakMinMs": 60000,
+    "breakMaxMs": 86400000,
+    "breakRegularityMaxMs": 31536000000
+  },
+  "encoding": {
+    "base64url": "RFC 4648 section 5 without padding",
+    "keyId": "lowercase hex",
+    "mac": "HMAC-SHA256"
+  },
+  "ownerKey": {
+    "textPrefix": "LKBX1",
+    "text": "{textPrefix}.{key id}.{base64url(owner key)}",
+    "idLabel": "lkbx-owner-id-v1",
+    "commandLabel": "lkbx-owner-cmd-v1",
+    "statusLabel": "lkbx-owner-rpt-v1",
+    "keyId": "the first keyIdBytes of HMAC(owner key, idLabel)",
+    "commandKey": "HMAC(owner key, commandLabel)",
+    "statusKey": "HMAC(owner key, statusLabel)"
+  },
+  "signing": {
+    "commandPrefix": "o1.cmd",
+    "statusPrefix": "o1.rpt",
+    "signatureField": "sig",
+    "command": {
+      "head": "the request as UTF-8 JSON text without its closing brace",
+      "signature": "base64url(HMAC(command key, \"{commandPrefix}.{key id}.{challenge}.{head}\"))",
+      "tail": ",\"sig\":\"{signature}\"}",
+      "message": "{head}{tail}"
+    },
+    "status": {
+      "payload": "the text of result.s, a base64url JSON object",
+      "signature": "base64url(HMAC(status key, \"{statusPrefix}.{key id}.{nonce}.{payload}\"))"
+    },
+    "rules": [
+      "sig is the last field of the request, written exactly as in message, with nothing after it. The box checks the bytes it received and never rewrites the JSON, so the order and spacing of the other fields are the client's own.",
+      "A signed request writes id, op and path itself; an operation without a path has \"path\":\"\".",
+      "challenge is the text the box returned, not its bytes. It belongs to one connection and ends after challengeTtlMs, with the next read of owner.challenge, or when the connection ends.",
+      "Whoever signs refuses a challenge that does not match its pattern (challenge.result.challenge) and signs nothing with it, because the text becomes part of what is signed. vectors.badChallenges are examples.",
+      "The key id in the signed text is the signer's own, made from the owner key (ownerKey.keyId). A signer never takes the kid that came with a challenge for it, for the same reason.",
+      "Under one challenge every signed request has a higher id than the last one the box accepted.",
+      "Every request on one connection has its own id, also when a refused request is sent again: RAD BLE answers a repeated id with its first answer. After challenge_expired, read a new challenge and sign the request again with a new, higher id.",
+      "An owned box takes only signed requests for everything that is not a read: the lease operations, sessions, settings and Wi-Fi. A signature does not replace the lease: session.apply and setting.write also carry the lease that a signed control.acquire returned.",
+      "Reads are never signed. Only owner.status is proof of the state of the box.",
+      "Whoever checks a status makes the nonce itself, takes one answer to it, and only within challengeTtlMs. An older answer shows what the box once did, not what it does.",
+      "A signature proves who wrote a request, it does not hide it. The phone that carries a request can read it, the duration too, also when timeDisplay is false."
+    ]
+  },
+  "paths": {
+    "CLAIM": {
+      "path": "owner.claim",
+      "operations": [
+        "sensor.read",
+        "setting.write"
+      ],
+      "signed": false
+    },
+    "CONFIRM": {
+      "path": "owner.confirm",
+      "operations": [
+        "setting.write"
+      ],
+      "signed": true
+    },
+    "RELEASE": {
+      "path": "owner.release",
+      "operations": [
+        "setting.write"
+      ],
+      "signed": true
+    },
+    "CHALLENGE": {
+      "path": "owner.challenge",
+      "operations": [
+        "sensor.read"
+      ],
+      "signed": false
+    },
+    "STATUS": {
+      "path": "owner.status",
+      "operations": [
+        "sensor.read"
+      ],
+      "signed": false
+    },
+    "SESSION": {
+      "path": "owner.session",
+      "operations": [
+        "session.apply"
+      ],
+      "signed": true
+    }
+  },
+  "claim": {
+    "write": {
+      "note": "setting.write owner.claim. The box asks \"Let {name} control this Lockbox?\" on its screen, and someone answers with its buttons. Allowed on a box that is unlocked, holds no session and has no owner.",
+      "args": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "minBytes": 1,
+          "maxBytes": 32,
+          "description": "The app as the box shows it. Printable ASCII; accents and typographic signs are replaced, anything else is left out."
+        }
+      },
+      "result": {
+        "state": "waiting",
+        "expiresInMs": 60000
+      }
+    },
+    "read": {
+      "note": "sensor.read owner.claim. Read it once a second while the question is on the screen.",
+      "result": {
+        "v": "1",
+        "state": "one of states",
+        "kid": "the key id, when state is owned",
+        "key": "the owner key text, once, with state ready"
+      },
+      "states": {
+        "open": "The box has no owner and asks nothing.",
+        "waiting": "The question is on the screen.",
+        "ready": "Someone pressed the button. The first read on the connection that asked carries key; no other read ever does. Store it, then send a signed owner.confirm within challengeTtlMs.",
+        "refused": "Someone refused. The box takes no other claim, from any phone, for claimPauseMs.",
+        "expired": "Nobody answered in claimTimeoutMs, or owner.confirm did not come in time.",
+        "owned": "The box has an owner."
+      }
+    },
+    "confirm": {
+      "note": "setting.write owner.confirm, signed with the new key. Only this stores the key; without it the box still has no owner and the app starts again.",
+      "args": {},
+      "result": {
+        "state": "owned",
+        "kid": "the key id"
+      }
+    },
+    "release": {
+      "note": "setting.write owner.release, signed. Removes the owner. Allowed on a box that is unlocked and holds no session. The box also offers it in Settings, on the same condition.",
+      "args": {},
+      "result": {
+        "state": "open"
+      }
+    }
+  },
+  "challenge": {
+    "note": "sensor.read owner.challenge. Each read makes a new challenge and ends the one before.",
+    "result": {
+      "v": "1",
+      "kid": "the key id",
+      "challenge": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{22}$",
+        "description": "base64url of challengeBytes random bytes."
+      },
+      "ttlMs": 120000
+    }
+  },
+  "session": {
+    "note": "session.apply owner.session, signed. args.action names the command and args.sessionId the session. The first session wins: while the box holds a session from the dashboard or one the wearer started, every action is refused with busy. A field that is not listed is refused with invalid_value.",
+    "sessionId": {
+      "type": "string",
+      "required": true,
+      "pattern": "^[A-Za-z0-9-]{1,36}$",
+      "description": "Chosen by the owner, new for every session."
+    },
+    "result": {
+      "sessionId": "The session of the command.",
+      "changed": "true, or false when the box had done it already. Neither is signed: read owner.status to know what the box does."
+    },
+    "actions": {
+      "offer": {
+        "note": "Offers a session. The box shows it, and the wearer accepts or declines with its buttons within five minutes. Repeating the offer of the same sessionId succeeds and changes nothing.",
+        "fields": {
+          "duration": {
+            "type": "integer",
+            "unit": "ms",
+            "required": true,
+            "min": 60000,
+            "max": 31536000000,
+            "description": "How long the box stays locked, from the moment the wearer accepts. At most lockedInDurationMaxMs when emergencyUnlock is false."
+          },
+          "emergencyUnlock": {
+            "type": "boolean",
+            "required": true,
+            "description": "Whether the wearer can open the box in an emergency. The wearer sees this before accepting. The owner can switch it on later (setTime), and nobody can switch it off."
+          },
+          "breakEnabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether the wearer may take breaks."
+          },
+          "breakMax": {
+            "type": "integer",
+            "unit": "ms",
+            "min": 60000,
+            "max": 86400000,
+            "default": 1800000,
+            "description": "How long a break may last, whoever starts it."
+          },
+          "breakRegularity": {
+            "type": "integer",
+            "unit": "ms",
+            "min": 0,
+            "max": 31536000000,
+            "default": 0,
+            "description": "How long the wearer waits from the start, and from the end of a break, before the next one."
+          },
+          "breakKeyholderOnly": {
+            "type": "boolean",
+            "default": false,
+            "description": "Only the owner starts breaks."
+          },
+          "timeDisplay": {
+            "type": "boolean",
+            "default": true,
+            "description": "Whether the box shows the time left. When false, the status does not tell it either."
+          },
+          "displayElapsedTime": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether the box shows the time since the start instead, when timeDisplay is false."
+          },
+          "lockName": {
+            "type": "string",
+            "maxBytes": 32,
+            "default": "",
+            "description": "Name of the session on the box."
+          },
+          "requestedBy": {
+            "type": "string",
+            "maxBytes": 32,
+            "default": "",
+            "description": "Who offers it, as the box shows it. Empty: the name given in the claim."
+          }
+        }
+      },
+      "setTime": {
+        "note": "Sets the time left of the running session.",
+        "fields": {
+          "duration": {
+            "type": "integer",
+            "unit": "ms",
+            "required": true,
+            "min": 60000,
+            "max": 31536000000,
+            "description": "Counted from now. At most lockedInDurationMaxMs while emergency unlock is off."
+          },
+          "emergencyUnlock": {
+            "type": "boolean",
+            "description": "Only true is allowed: emergency unlock can be switched on during a session, never off."
+          }
+        }
+      },
+      "break": {
+        "note": "Opens the box for a break. Allowed at any time during the session.",
+        "fields": {}
+      },
+      "breakEnd": {
+        "note": "Asks the wearer to end the break. The box locks when they close it and press the button.",
+        "fields": {}
+      },
+      "unlock": {
+        "note": "Ends the session and opens the box, or withdraws an offer that is not accepted yet. Sent again after the session has ended, it has the box try once more to open a paddle that is still locked in.",
+        "fields": {}
+      }
+    }
+  },
+  "status": {
+    "note": "sensor.read owner.status. The app sends a nonce made by whoever checks the answer; the box signs the answer with it, so a stored answer cannot be shown again.",
+    "args": {
+      "nonce": {
+        "type": "string",
+        "required": true,
+        "pattern": "^[A-Za-z0-9_-]{22}$",
+        "description": "base64url of nonceBytes random bytes."
+      }
+    },
+    "result": {
+      "kid": "the key id",
+      "s": "base64url of the status as JSON text",
+      "sig": "the signature over it"
+    },
+    "fields": {
+      "state": {
+        "type": "string",
+        "values": {
+          "open": "Unlocked, no session.",
+          "offered": "The owner's offer waits for the wearer.",
+          "locked": "The owner's session is running.",
+          "break": "The owner's session is on a break.",
+          "ready": "The time of the owner's session is up; the box opens when the wearer presses its button.",
+          "lockout": "After an emergency unlock. No new session for up to 24 hours, unless the wearer starts one on the box.",
+          "in_use": "The box holds a session from the dashboard or one the wearer started."
+        }
+      },
+      "sessionId": {
+        "type": "string",
+        "description": "The owner's running or offered session, else the last one. Empty when there was none."
+      },
+      "paddle": {
+        "type": "boolean",
+        "description": "The paddle is locked in."
+      },
+      "backplate": {
+        "type": "boolean",
+        "description": "The backplate is on."
+      },
+      "left": {
+        "type": "integer|null",
+        "unit": "ms",
+        "description": "Time left of the owner's session, or of the offer. null when the session hides its timer or there is none."
+      },
+      "emergency": {
+        "type": "string",
+        "values": {
+          "on": "The wearer can open the box in an emergency.",
+          "off": "The wearer cannot."
+        }
+      },
+      "clock": {
+        "type": "boolean",
+        "description": "False when the box lost its clock during the session, after losing all power. The lock then goes on with the time that was left when the box last wrote it down, which it does every ten minutes while it is awake and every few hours while it sleeps. The time without power counts once the box gets the real time again over Wi-Fi."
+      },
+      "event": {
+        "type": "integer",
+        "description": "Number of the latest entry in the event log of the box (sensor.read lockbox.events)."
+      },
+      "end": {
+        "type": "string",
+        "values": {
+          "": "The session named in sessionId has not ended.",
+          "declined": "The wearer declined the offer.",
+          "timeout": "Nobody answered the offer.",
+          "timer": "The time was up and the box opened.",
+          "owner": "The owner unlocked it or withdrew the offer.",
+          "emergency": "The wearer used emergency unlock."
+        }
+      }
+    }
+  },
+  "errors": {
+    "signature_required": "The box has an owner (or a new key waits for owner.confirm) and the request has no sig as its last field.",
+    "signature_invalid": "The signature does not match: another key, another challenge, or a changed request.",
+    "challenge_expired": "No challenge is valid on this connection. Read a new one.",
+    "request_replayed": "The id is not higher than the last one accepted under this challenge.",
+    "invalid_request": "A signed request leaves out id, op or path, or is not one object in standard JSON with nothing after it.",
+    "owner_exists": "owner.claim on a box that has an owner.",
+    "busy": "The box holds a session that is not the owner's, or is occupied for a moment. For owner.claim also: another phone's question is on the screen, or someone has just refused.",
+    "invalid_state": "Not possible now: no such session, a claim or release on a locked box, a new offer during the owner's own session or the emergency lockout, a read of owner.challenge or owner.status on a box without an owner.",
+    "invalid_value": "A field is missing, unknown, of another type or out of range.",
+    "lease_required": "session.apply or setting.write without a valid lease.",
+    "storage_failed": "The box could not save the change and did not carry it out, or could not read its owner key.",
+    "unknown_path": "This firmware does not offer the protocol."
+  },
+  "vectors": {
+    "note": "Test key. Never use it in a box.",
+    "ownerKeyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "keyId": "57ded90da59c1368",
+    "ownerKeyText": "LKBX1.57ded90da59c1368.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "commandKeyHex": "8592244d3449961e887f7b47e145e2c58bebd29dce0dddbc11902a61c0434ce6",
+    "statusKeyHex": "b502b8287beb6487bd06cca461a408ab1a0915c57d2a28eb2fb49e9d614cdec2",
+    "challenge": "oKGio6SlpqeoqaqrrK2urw",
+    "badChallenges": [
+      {
+        "name": "empty",
+        "challenge": ""
+      },
+      {
+        "name": "one character short",
+        "challenge": "oKGio6SlpqeoqaqrrK2ur"
+      },
+      {
+        "name": "one character more",
+        "challenge": "oKGio6SlpqeoqaqrrK2urwA"
+      },
+      {
+        "name": "padded",
+        "challenge": "oKGio6SlpqeoqaqrrK2urw=="
+      },
+      {
+        "name": "plain base64",
+        "challenge": "+/Gio6SlpqeoqaqrrK2urw"
+      },
+      {
+        "name": "a line break after it",
+        "challenge": "oKGio6SlpqeoqaqrrK2urw\n",
+        "note": "Some languages let $ match before a line break at the end."
+      },
+      {
+        "name": "a line break before it",
+        "challenge": "\noKGio6SlpqeoqaqrrK2urw"
+      },
+      {
+        "name": "more text after a valid one",
+        "challenge": "oKGio6SlpqeoqaqrrK2urw.{}"
+      }
+    ],
+    "commands": [
+      {
+        "name": "confirm",
+        "request": "{\"v\":1,\"id\":3,\"op\":\"setting.write\",\"path\":\"owner.confirm\",\"lease\":305419896,\"sig\":\"aQhN3GGTXxcnptQmkexmmmVDfwReFwPjjxfSCRN03hc\"}"
+      },
+      {
+        "name": "acquire",
+        "request": "{\"v\":1,\"id\":11,\"op\":\"control.acquire\",\"path\":\"\",\"args\":{\"ttl\":30},\"sig\":\"nSq0_l2AEYqpfZl8WYvLaSwSPRtfZYlaz95LKfm2Rpc\"}"
+      },
+      {
+        "name": "offer",
+        "request": "{\"v\":1,\"id\":12,\"op\":\"session.apply\",\"path\":\"owner.session\",\"lease\":305419896,\"args\":{\"action\":\"offer\",\"sessionId\":\"018f3c1e-7a52-7c1a-9d3e-5b1f0c2d4e6a\",\"duration\":86400000,\"emergencyUnlock\":true},\"sig\":\"rCG4M8UOsoOZb9r0Gm9Hy8iH0CngWCn7zkqZPoyXVTo\"}"
+      },
+      {
+        "name": "setTime",
+        "request": "{\"v\":1,\"id\":13,\"op\":\"session.apply\",\"path\":\"owner.session\",\"lease\":305419896,\"args\":{\"action\":\"setTime\",\"sessionId\":\"018f3c1e-7a52-7c1a-9d3e-5b1f0c2d4e6a\",\"duration\":90000000},\"sig\":\"2ls5z_3sdvYuSWclWWj8rTtwAW59CBPZQjDopgJC3XI\"}"
+      },
+      {
+        "name": "unlock",
+        "request": "{\"v\":1,\"id\":14,\"op\":\"session.apply\",\"path\":\"owner.session\",\"lease\":305419896,\"args\":{\"action\":\"unlock\",\"sessionId\":\"018f3c1e-7a52-7c1a-9d3e-5b1f0c2d4e6a\"},\"sig\":\"ZWq_0AjE4u2yRmdfpFZuW6z8O-P9fV3-hwzyhfp5mso\"}"
+      },
+      {
+        "name": "largest offer",
+        "request": "{\"v\":1,\"id\":4294967295,\"op\":\"session.apply\",\"path\":\"owner.session\",\"lease\":4294967295,\"args\":{\"action\":\"offer\",\"sessionId\":\"018f3c1e-7a52-7c1a-9d3e-5b1f0c2d4e6a\",\"duration\":604800000,\"emergencyUnlock\":false,\"breakEnabled\":false,\"breakMax\":86400000,\"breakRegularity\":604800000,\"breakKeyholderOnly\":false,\"timeDisplay\":false,\"displayElapsedTime\":false,\"lockName\":\"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\",\"requestedBy\":\"KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK\"},\"sig\":\"1RRS_sxNCNB7UuE8yLgKrHNO3JvKFW3S6XTP3hskmZ8\"}",
+        "note": "Every field at its longest."
+      }
+    ],
+    "statuses": [
+      {
+        "name": "locked",
+        "nonce": "wMHCw8TFxsfIycrLzM3Ozw",
+        "status": "{\"state\":\"locked\",\"sessionId\":\"018f3c1e-7a52-7c1a-9d3e-5b1f0c2d4e6a\",\"paddle\":true,\"backplate\":true,\"left\":86391000,\"emergency\":\"on\",\"clock\":true,\"event\":412,\"end\":\"\"}",
+        "result": "{\"kid\":\"57ded90da59c1368\",\"s\":\"eyJzdGF0ZSI6ImxvY2tlZCIsInNlc3Npb25JZCI6IjAxOGYzYzFlLTdhNTItN2MxYS05ZDNlLTViMWYwYzJkNGU2YSIsInBhZGRsZSI6dHJ1ZSwiYmFja3BsYXRlIjp0cnVlLCJsZWZ0Ijo4NjM5MTAwMCwiZW1lcmdlbmN5Ijoib24iLCJjbG9jayI6dHJ1ZSwiZXZlbnQiOjQxMiwiZW5kIjoiIn0\",\"sig\":\"SUopuKNqXg_7acPVMzuBlaymPIUU0a_aK8jc9DwBreY\"}"
+      },
+      {
+        "name": "hidden timer",
+        "nonce": "wMHCw8TFxsfIycrLzM3Ozw",
+        "status": "{\"state\":\"locked\",\"sessionId\":\"018f3c1e-7a52-7c1a-9d3e-5b1f0c2d4e6a\",\"paddle\":true,\"backplate\":true,\"left\":null,\"emergency\":\"off\",\"clock\":true,\"event\":413,\"end\":\"\"}",
+        "result": "{\"kid\":\"57ded90da59c1368\",\"s\":\"eyJzdGF0ZSI6ImxvY2tlZCIsInNlc3Npb25JZCI6IjAxOGYzYzFlLTdhNTItN2MxYS05ZDNlLTViMWYwYzJkNGU2YSIsInBhZGRsZSI6dHJ1ZSwiYmFja3BsYXRlIjp0cnVlLCJsZWZ0IjpudWxsLCJlbWVyZ2VuY3kiOiJvZmYiLCJjbG9jayI6dHJ1ZSwiZXZlbnQiOjQxMywiZW5kIjoiIn0\",\"sig\":\"a-bIPPHruvKINBBEaGiEzPbiKrHmjXd2wq4tajThLjo\"}"
+      },
+      {
+        "name": "open after an emergency unlock",
+        "nonce": "wMHCw8TFxsfIycrLzM3Ozw",
+        "status": "{\"state\":\"lockout\",\"sessionId\":\"018f3c1e-7a52-7c1a-9d3e-5b1f0c2d4e6a\",\"paddle\":false,\"backplate\":true,\"left\":null,\"emergency\":\"on\",\"clock\":true,\"event\":414,\"end\":\"emergency\"}",
+        "result": "{\"kid\":\"57ded90da59c1368\",\"s\":\"eyJzdGF0ZSI6ImxvY2tvdXQiLCJzZXNzaW9uSWQiOiIwMThmM2MxZS03YTUyLTdjMWEtOWQzZS01YjFmMGMyZDRlNmEiLCJwYWRkbGUiOmZhbHNlLCJiYWNrcGxhdGUiOnRydWUsImxlZnQiOm51bGwsImVtZXJnZW5jeSI6Im9uIiwiY2xvY2siOnRydWUsImV2ZW50Ijo0MTQsImVuZCI6ImVtZXJnZW5jeSJ9\",\"sig\":\"IibPkxeP4QIxbEaWA9SOw9__6IIDuFIe6M59GaLLQys\"}"
+      }
+    ]
+  }
+}

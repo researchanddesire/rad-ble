@@ -52,6 +52,8 @@ void expectCode(const Answer &answer, const std::string &wanted,
 }
 #define EXPECT_CODE(answer, wanted) expectCode((answer), (wanted), #answer, __LINE__)
 
+const std::string SIGNED = R"(,"sig":"test")";
+
 // A request the product's command handler was given.
 struct Handled {
   uint16_t connection;
@@ -83,6 +85,7 @@ public:
       ++static_cast<Device *>(context)->leaseReleases;
     };
     config.callbacks.authorizeHandler = authorize;
+    config.callbacks.requestVerifyHandler = verify;
     if (stopsOnExpiry)
       config.callbacks.leaseStopHandler = [](uint16_t connection, void *context) {
         auto &device = *static_cast<Device *>(context);
@@ -170,6 +173,7 @@ public:
   std::function<void()> meanwhile; // happens while the next request is handled
   std::vector<uint32_t> authorizedLeases;
   const char *refuse = nullptr; // error code the product's authorizeHandler gives
+  bool signedOnly = false;      // the product takes only signed requests
   int leaseReleases = 0;
   std::vector<uint16_t> expiryStops; // whose lease ended with a stop
 
@@ -189,6 +193,16 @@ private:
     return device.refuse == nullptr
                ? radble::Result::success()
                : radble::Result::failure(device.refuse, "Refused by the product");
+  }
+
+  // SIGNED at the end of the bytes stands for a signature.
+  static radble::Result verify(const radble::RequestMessage &request, void *context) {
+    const std::string bytes(reinterpret_cast<const char *>(request.data), request.length);
+    if (!static_cast<Device *>(context)->signedOnly ||
+        (request.spelledOut && bytes.size() > SIGNED.size() &&
+         bytes.compare(bytes.size() - 1 - SIGNED.size(), SIGNED.size(), SIGNED) == 0))
+      return radble::Result::success();
+    return radble::Result::failure("unauthorized", "Not signed");
   }
 
   const int failuresBefore_ = failures;
@@ -361,6 +375,22 @@ void testOtherChecksStay() {
   EXPECT(device.handled.size() == 1);
 }
 
+// A product that takes only signed requests gets none past its
+// requestVerifyHandler: no stop, and no lease operation either.
+void testSignedRequestsOnly() {
+  Device device;
+  device.signedOnly = true;
+  EXPECT_CODE(device.send(REMOTE, EMERGENCY_STOP), "unauthorized");
+  EXPECT_CODE(device.send(REMOTE, SPEED_ZERO), "unauthorized");
+  EXPECT_CODE(device.send(REMOTE, R"("op":"control.acquire")"), "unauthorized");
+  EXPECT(device.handled.empty() && device.authorizedLeases.empty());
+
+  EXPECT_CODE(device.send(REMOTE, R"("op":"control.acquire","path":"")" + SIGNED), "ok");
+  EXPECT_CODE(device.send(PHONE, EMERGENCY_STOP + SIGNED), "ok");
+  EXPECT_CODE(device.send(PHONE, SPEED_ZERO + SIGNED), "ok");
+  EXPECT(device.handled.size() == 2);
+}
+
 void testPairingStays() {
   Device device(MACHINE, radble::Security::Paired);
   EXPECT_CODE(device.send(REMOTE, EMERGENCY_STOP), "pairing_required");
@@ -513,6 +543,22 @@ void testOnlyRenewalInTimeHoldsUpTheEnd() {
   EXPECT(device.expiryStops == std::vector<uint16_t>({PHONE}));
 }
 
+// A renewal without a signature that the product asks for holds up nothing: the
+// lease ends as soon as it has been refused.
+void testRefusedRenewalKeepsNothing() {
+  Device device;
+  device.signedOnly = true;
+  const std::string lease = Device::leaseField(device.send(
+      PHONE, Device::acquisition(3, STOP_ON_EXPIRY) + R"(,"path":"")" + SIGNED));
+  device.meanwhile = [] { host::nowMs += 3500; };
+  device.write(PHONE, STROKE + lease + SIGNED);
+  const uint32_t renewal = device.write(PHONE, RENEWAL + lease);
+  host::runServerTask();
+  EXPECT(device.handled.size() == 1);
+  EXPECT_CODE(device.answerTo(PHONE, renewal), "unauthorized");
+  EXPECT(device.expiryStops == std::vector<uint16_t>({PHONE}));
+}
+
 // A lease that its holder gave back in time, or took anew, stops nothing either.
 void testDecisionBehindLongRequest() {
   for (const bool givesBack : {true, false}) {
@@ -632,6 +678,7 @@ int main() {
   testOtherSpeedsNeedTheLease();
   testProductWithoutStops();
   testOtherChecksStay();
+  testSignedRequestsOnly();
   testPairingStays();
   testStopRunsAfterWaitingRequests();
   testDisconnects();
@@ -640,6 +687,7 @@ int main() {
   testTakeoverAfterExpiry();
   testRenewalBehindLongRequest();
   testOnlyRenewalInTimeHoldsUpTheEnd();
+  testRefusedRenewalKeepsNothing();
   testDecisionBehindLongRequest();
   testTakeoverWaitsForTheRenewal();
   testNewClientOnTheSameHandle();

@@ -153,6 +153,17 @@ void cacheAndSessions() {
   assert(mutations == 2 && cache.lookup(a, 11)->data.empty());
   sessions.close(7);
   assert(!sessions.get(7, false) && sessions.get(9, false) == b);
+  Copy::deny = false;
+  {
+    // A confidential response keeps its place, not its text, also in an entry
+    // that held another response before.
+    Cache<Copy, 1> once;
+    once.remember(b, 1, frame);
+    assert(!once.lookup(b, 1)->data.empty());
+    once.remember(b, 2, frame, false);
+    assert(once.lookup(b, 2)->data.empty() && !once.lookup(b, 1));
+  }
+  Copy::deny = true;
   const auto next = sessions.get(7, true);
   assert(next != a && !cache.lookup(next, 11));
   execute(next, 11);

@@ -80,6 +80,15 @@ inline bool operationIsReadOnly(const char *operation) {
   return false;
 }
 
+// Requests that go to the product's requestVerifyHandler: everything that is
+// not a read. device.capabilities is answered from Protocol Info. An unknown
+// operation counts as a change, like one a product handler adds later.
+inline bool requestNeedsVerification(const char *operation) {
+  return !operationIsReadOnly(operation) &&
+         (operation == nullptr ||
+          std::strcmp(operation, "device.capabilities") != 0);
+}
+
 // ---------------------------------------------------------------------------
 // Logging
 
@@ -111,38 +120,59 @@ inline size_t logSafe(const char *text, size_t length, char *out,
   return written;
 }
 
-// Copies a JSON response into `out` with the digits of every "lease" and
-// "resumeKey" number replaced by '*', for verbose logs. Always terminates
-// `out`; text that does not fit is cut.
+// Copies a JSON response into `out` for verbose logs, with the digits of every
+// "lease" and "resumeKey" number and the text of every "key" string replaced by
+// '*'. Always terminates `out`; text that does not fit is cut.
 inline size_t redactSecrets(const char *json, size_t length, char *out,
                             size_t outSize) {
   if (out == nullptr || outSize == 0)
     return 0;
   if (json == nullptr)
     length = 0;
-  static const char *const KEYS[] = {"\"lease\":", "\"resumeKey\":"};
+  static const char *const NUMBERS[] = {"\"lease\":", "\"resumeKey\":"};
+  static const char *const STRINGS[] = {"\"key\":\""};
   size_t written = 0;
   size_t index = 0;
+  const auto copy = [&](size_t count) {
+    for (; count > 0 && index < length; --count, ++index)
+      if (written < outSize - 1)
+        out[written++] = json[index];
+  };
+  const auto mask = [&] {
+    if (written < outSize - 1)
+      out[written++] = '*';
+    ++index;
+  };
+  const auto starts = [&](const char *key) {
+    const size_t keyLength = std::strlen(key);
+    return index + keyLength <= length &&
+           std::memcmp(json + index, key, keyLength) == 0;
+  };
   while (index < length && written < outSize - 1) {
     bool masked = false;
-    for (const char *key : KEYS) {
-      const size_t keyLength = std::strlen(key);
-      if (index + keyLength <= length &&
-          std::memcmp(json + index, key, keyLength) == 0) {
-        for (size_t copy = 0; copy < keyLength && written < outSize - 1; ++copy)
-          out[written++] = json[index + copy];
-        index += keyLength;
-        while (index < length && json[index] >= '0' && json[index] <= '9') {
-          if (written < outSize - 1)
-            out[written++] = '*';
-          ++index;
-        }
-        masked = true;
-        break;
+    for (const char *key : NUMBERS) {
+      if (!starts(key))
+        continue;
+      copy(std::strlen(key));
+      while (index < length && json[index] >= '0' && json[index] <= '9')
+        mask();
+      masked = true;
+      break;
+    }
+    for (const char *key : STRINGS) {
+      if (masked || !starts(key))
+        continue;
+      copy(std::strlen(key));
+      // An escaped quote does not end the text.
+      while (index < length && json[index] != '"') {
+        if (json[index] == '\\' && index + 1 < length)
+          mask();
+        mask();
       }
+      masked = true;
     }
     if (!masked)
-      out[written++] = json[index++];
+      copy(1);
   }
   out[written] = '\0';
   return written;
