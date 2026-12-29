@@ -178,6 +178,24 @@ inline size_t redactSecrets(const char *json, size_t length, char *out,
   return written;
 }
 
+// Decides which texts too long for one message are worth a log line: each new
+// longest one of its slot. A text that stays too long is then logged once
+// instead of at every refresh.
+template <size_t Slots> class OversizeLog {
+public:
+  bool newLongest(size_t slot, size_t length) {
+    const auto bytes =
+        static_cast<uint16_t>(length < UINT16_MAX ? length : UINT16_MAX);
+    if (slot >= Slots || bytes <= longest_[slot])
+      return false;
+    longest_[slot] = bytes;
+    return true;
+  }
+
+private:
+  uint16_t longest_[Slots]{};
+};
+
 // ---------------------------------------------------------------------------
 // Request queues
 

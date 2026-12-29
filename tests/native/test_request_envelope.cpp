@@ -11,6 +11,7 @@
 using radble::fitsRequestQueue;
 using radble::MAX_MESSAGE_BYTES;
 using radble::parseRequestEnvelope;
+using radble::isLeaseRequest;
 using radble::requestId;
 using radble::RequestCheck;
 
@@ -247,6 +248,23 @@ void testRequestIdOfDamagedText() {
   EXPECT(requestId(nullptr, 0) == 0);
 }
 
+bool concernsLease(const std::string &text) {
+  // A copy of exactly this length, so that a read past it is reported.
+  const std::vector<uint8_t> bytes(text.begin(), text.end());
+  return isLeaseRequest(bytes.data(), bytes.size());
+}
+
+void testLeaseRequests() {
+  EXPECT(concernsLease(R"({"v":1,"id":2,"op":"control.renew","args":{"ttl":5},"lease":7})"));
+  EXPECT(concernsLease(R"({"lease":7,"v":1,"id":3,"op" : "control.release"})"));
+  EXPECT(concernsLease(R"({"v":1,"id":4,"op":"control.acquire"})"));
+  EXPECT(!concernsLease(R"({"v":1,"id":5,"op":"target.set","path":"target.home","lease":7})"));
+  EXPECT(!concernsLease(R"({"v":1,"id":6,"op":"setting.write","path":"remote.control.mode"})"));
+  EXPECT(!concernsLease(R"({"v":1,"id":7,"op":"control)"));
+  EXPECT(!concernsLease("\""));
+  EXPECT(!isLeaseRequest(nullptr, 0));
+}
+
 }  // namespace
 
 // What a client signs must be in its message: a value the server filled in is
@@ -304,6 +322,7 @@ void testNothingFollowsASignedRequest() {
 int main() {
   testRequestIdMatchesTheDocument();
   testRequestIdOfDamagedText();
+  testLeaseRequests();
   testValidRequest();
   testDefaults();
   testNonIntegerIdUsesFallback();
